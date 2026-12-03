@@ -31,8 +31,9 @@ def header(sha, engine):
 
 
 class FakeFile:
-    def __init__(self, id, filename, content):
+    def __init__(self, id, filename, content, meta=None):
         self.id, self.filename, self.data = id, filename, {"content": content}
+        self.meta = meta or {}
 
 
 FILES: dict[str, FakeFile] = {}
@@ -180,8 +181,8 @@ def reset():
     tool_module.Tools._missing_cache.clear()
 
 
-def add_file(id, name, content):
-    FILES[id] = FakeFile(id, name, content)
+def add_file(id, name, content, meta=None):
+    FILES[id] = FakeFile(id, name, content, meta)
     return {"type": "file", "id": id}
 
 
@@ -350,6 +351,35 @@ def test_markdown_without_markgate_info_is_unresolved():
         and res["unresolved"] == [IMG[1]]
         and REQUESTS == []
     )
+
+
+def test_file_hash_fallback_after_reindex_lost_chunk_metadata():
+    # Header removed and open-webui re-indexed from the stored text: no MarkGate chunk metadata
+    # left, only the sha256 open-webui computed at upload (file.meta.file_hash). Engine unknown.
+    f = add_file(
+        "f1",
+        "report.pdf",
+        f"# R\n![](imgs/{IMG[1]}.jpg)",
+        meta={"file_hash": SHA1.upper(), "content_type": "application/pdf"},
+    )
+    CHUNK_META["f1"] = {"file_hash": SHA1, "file_id": "f1"}
+    STORE[(SHA1, "foil")] = {f"imgs/{IMG[1]}.jpg"}
+    res, _ = call([f], image_ids=[IMG[1]])
+    assert res["status"] == "ok" and res["found"][0]["source_sha256"] == SHA1
+    # .jpg: docling could also hold it, foil (first valve engine) is tried first
+    assert [r["engine"] for r in REQUESTS] == ["foil"]
+
+
+def test_file_hash_not_used_for_text_uploads():
+    # A text upload may be a re-ingested MarkGate export: its file_hash is the export's own hash.
+    f = add_file(
+        "f1",
+        "export.md",
+        f"![](imgs/{IMG[1]}.jpg)",
+        meta={"file_hash": SHA_MD, "content_type": "text/markdown"},
+    )
+    res, _ = call([f], image_ids=[IMG[1]])
+    assert res["unresolved"] == [IMG[1]] and REQUESTS == []
 
 
 def test_knowledge_collection_from_model():

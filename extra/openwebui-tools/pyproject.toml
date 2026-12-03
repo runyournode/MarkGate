@@ -19,5 +19,10 @@ dev = [
 [tool.uv]
 package = false
 
+[tool.ruff]
+# The files run inside Open WebUI (Python 3.11+): never format to newer syntax
+# (e.g. Python 3.14's unparenthesized `except A, B:`), whatever the repository's target.
+target-version = "py311"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

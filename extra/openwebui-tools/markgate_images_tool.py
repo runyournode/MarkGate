@@ -16,7 +16,8 @@ description: Lets a vision model look at the images referenced in documents conv
 # This tool finds, for each requested image id, which document of the conversation references it
 # and which sha256/engine that document has — from the MarkGate header at the top of the stored
 # Markdown ("<!-- markgate: source_sha256=... extraction_engine=... -->"), else from the
-# MarkGate metadata open-webui stored on the document's chunks. Ids are grouped per document, one
+# MarkGate metadata open-webui stored on the document's chunks, else (non-text uploads) from the
+# sha256 open-webui computed itself at upload (file.meta.file_hash). Ids are grouped per document, one
 # POST /images per (sha256, engine), and the images are returned as data URIs: open-webui
 # (>= 0.13.5, native function calling, model with Vision) hands them to the model right after the
 # tool result.
@@ -495,8 +496,17 @@ class Tools:
         return docs
 
     async def _document(self, f: Any) -> _Doc | None:
-        """sha/engine of one open-webui file: MarkGate header of its stored Markdown, else the
-        MarkGate metadata on its vector-DB chunks. None if it wasn't converted by MarkGate."""
+        """sha/engine of one open-webui file, first found of:
+
+        1. the MarkGate header of its stored Markdown;
+        2. the MarkGate metadata on its vector-DB chunks (lost when open-webui re-indexes from the
+           stored text: content edited in the UI, or a knowledge re-index whose re-extraction
+           failed);
+        3. the sha256 open-webui computed itself at upload (`file.meta.file_hash`), engine unknown
+           (the valve engines are tried). Only for non-text files: a text upload may be a
+           re-ingested MarkGate export, whose own hash is not the source document's.
+
+        None if none applies (not converted by MarkGate, or nothing left to identify it)."""
         text = ((getattr(f, "data", None) or {}).get("content")) or ""
         name = getattr(f, "filename", None) or getattr(f, "id", "?")
         m = _HEADER_RE.search(text[:_HEADER_SCAN_CHARS])
@@ -507,6 +517,11 @@ class Tools:
         if _SHA256_RE.match(sha):
             engine = str(meta.get("extraction_engine") or "").lower() or None
             return _Doc(name, sha, engine, text)
+        file_meta = getattr(f, "meta", None) or {}
+        file_hash = str(file_meta.get("file_hash") or "").lower()
+        content_type = str(file_meta.get("content_type") or "").lower()
+        if _SHA256_RE.match(file_hash) and not content_type.startswith("text/"):
+            return _Doc(name, file_hash, None, text)
         return None
 
 
