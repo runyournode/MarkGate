@@ -11,6 +11,7 @@
 
 import asyncio
 import inspect
+import json
 import logging
 from collections.abc import Awaitable
 import uuid
@@ -183,6 +184,33 @@ async def save_index(index: Index, now: float) -> None:
         await s3_delete_keys(old)
 
 
+def new_run_id(now: float) -> str:
+    return (
+        datetime.fromtimestamp(now, UTC).strftime("%Y%m%dT%H%M%SZ-")
+        + uuid.uuid4().hex[:6]
+    )
+
+
+async def read_index() -> Index | None:
+    """The index as last written (read only: no repair, no flush), or None if absent."""
+    data = await s3_get_bytes(INDEX_KEY)
+    return None if data is None else await asyncio.to_thread(Index.from_bytes, data)
+
+
+async def get_run(run_id: str) -> dict | None:
+    """A finished run's report, from the index."""
+    index = await read_index()
+    if index is None:
+        return None
+    try:
+        row = index.conn.execute(
+            "SELECT report FROM runs WHERE id = ?", (run_id,)
+        ).fetchone()
+    finally:
+        index.close()
+    return None if row is None else json.loads(row[0])
+
+
 async def run_job(
     *,
     purge: bool | None = None,
@@ -200,11 +228,7 @@ async def run_job(
         if lock is None:
             raise JobBusy
         redis_now = await _redis_now()
-        run_id = (
-            run_id
-            or datetime.fromtimestamp(redis_now, UTC).strftime("%Y%m%dT%H%M%SZ-")
-            + uuid.uuid4().hex[:6]
-        )
+        run_id = run_id or new_run_id(redis_now)
         purge = settings.retention_enabled if purge is None else purge
         dry_run = settings.retention_dry_run if dry_run is None else dry_run
         report: dict = {

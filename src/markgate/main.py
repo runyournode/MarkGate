@@ -12,6 +12,7 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 from fastapi_offline import FastAPIOffline
 
+import admin_routes
 import alias_routes
 import api
 import auto_routes
@@ -62,6 +63,7 @@ if auto_router := auto_routes.build_router():
     app.include_router(auto_router)
 app.include_router(api.router)
 app.include_router(alias_routes.build_router())
+app.include_router(admin_routes.router)
 
 
 if __name__ == "__main__":

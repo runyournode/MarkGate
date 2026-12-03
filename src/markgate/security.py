@@ -94,3 +94,11 @@ async def verify_api_key_images(
     """Check the client's Bearer token for POST /images against CLIENT_API_KEY_IMAGES (images
     are looked up by document hash, not through a Version). Fails closed if it's unset."""
     return _check_dedicated_bearer(auth, settings.client_api_key_images, "/images")
+
+
+async def verify_api_key_admin(
+    auth: HTTPAuthorizationCredentials | None = Depends(_bearer),
+) -> str:
+    """Check the client's Bearer token for /admin/* routes against CLIENT_API_KEY_ADMIN. Fails
+    closed if it's unset."""
+    return _check_dedicated_bearer(auth, settings.client_api_key_admin, "/admin/*")

@@ -455,3 +455,39 @@ def test_the_index_survives_its_round_trip():
     again = Index.from_bytes(index.to_bytes())
     assert again.grace_from == 12.0
     asyncio.run(asyncio.sleep(0))
+
+
+def test_stats_weigh_the_cache_gain_against_the_purge_cost(s3):
+    async def test(client: Redis):
+        from retention import stats
+
+        info = await cache(s3, H1, "foil", [])
+        for duration in (10, 20, 30):
+            await tracking.hit(H1, "foil", info, duration)
+        await job.run_job(purge=False)
+        edit_index(s3, no_grace)
+        await job.run_job(purge=True, now=await later(31))
+        await cache(s3, H1, "foil", [])  # asked again: a regret
+        await job.run_job(purge=False)
+
+        result = stats.compute(index_of(s3))
+        assert result["cache"]["hits"] == 3
+        assert result["cache"]["saved_upstream_ms"] == 3000
+        assert result["cache"]["saved_latency_ms"] == 3000 - 60
+        assert result["cache"]["misses"] == 2
+        assert result["purge_cost"]["regrets"] == 1
+        assert result["purge_cost"]["upstream_ms"] == 1000
+        assert result["purge_cost"]["most_reprocessed"] == [
+            {"hash": H1, "key": "foil", "kind": "processing", "regrets": 1}
+        ]
+        assert result["purge_cost"]["idle_days_percentiles"]["p50"] is not None
+        assert result["purge_gain"]["processings"] == 1
+        assert result["purge_gain"]["freed_bytes"] > 0
+        assert result["net_upstream_ms"] == 2000
+        assert result["now_cached"]["processings"] == 1
+        assert len(result["recent_runs"]) == 3
+
+        tomorrow = await later(1)
+        assert stats.compute(index_of(s3), since=tomorrow)["cache"]["hits"] == 0
+
+    run(test)

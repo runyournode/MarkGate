@@ -83,7 +83,8 @@ CREATE TABLE IF NOT EXISTS daily (
     day TEXT PRIMARY KEY,        -- YYYY-MM-DD, UTC
     hits INTEGER NOT NULL DEFAULT 0,
     hit_ms INTEGER NOT NULL DEFAULT 0,
-    saved_upstream_ms INTEGER NOT NULL DEFAULT 0,
+    saved_upstream_ms INTEGER NOT NULL DEFAULT 0,  -- Σ hits × upstream_ms of their processing
+    saved_latency_ms INTEGER NOT NULL DEFAULT 0,   -- the same minus those hits' own duration
     unknown_cost_hits INTEGER NOT NULL DEFAULT 0,
     misses INTEGER NOT NULL DEFAULT 0,
     miss_upstream_ms INTEGER NOT NULL DEFAULT 0,
@@ -101,6 +102,7 @@ DAILY_COUNTERS = (
     "hits",
     "hit_ms",
     "saved_upstream_ms",
+    "saved_latency_ms",
     "unknown_cost_hits",
     "misses",
     "miss_upstream_ms",
@@ -397,7 +399,11 @@ class Index:
                 self.add_daily(ts, hits=hits, hit_ms=hit_ms, unknown_cost_hits=hits)
             else:
                 self.add_daily(
-                    ts, hits=hits, hit_ms=hit_ms, saved_upstream_ms=hits * upstream_ms
+                    ts,
+                    hits=hits,
+                    hit_ms=hit_ms,
+                    saved_upstream_ms=hits * upstream_ms,
+                    saved_latency_ms=hits * upstream_ms - hit_ms,
                 )
             report["hits"] += hits
 
