@@ -33,6 +33,12 @@ class _DownRedis:
     def lock(self, *args, **kwargs):
         return _DownLock()
 
+    def register_script(self, script):
+        async def down(*args, **kwargs):
+            raise redis.exceptions.ConnectionError("Error -2 connecting to valkey:6379")
+
+        return down
+
     def __getattr__(self, name):
         async def down(*args, **kwargs):
             raise redis.exceptions.ConnectionError("Error -2 connecting to valkey:6379")
@@ -106,7 +112,7 @@ def test_lock_timeout_is_still_504(s3, monkeypatch):
 def test_background_update_gives_up_quietly(s3, redis_down):
     asyncio.run(
         services.background_update_s3(
-            services.compute_hash(PDF), V1, "foil", "f.pdf", PDF, "application/pdf"
+            services.compute_hash(PDF), V1, "f.pdf", PDF, "application/pdf"
         )
     )
     assert not s3.puts

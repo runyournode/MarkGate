@@ -27,6 +27,7 @@ from fastapi import (
 from fastapi.responses import JSONResponse, FileResponse, Response
 
 import responders
+from retention import tracking
 from backends.foil import SpreadsheetOverrides
 from media import image_mime
 from schemas import (
@@ -200,6 +201,9 @@ async def get_images(
         )
         raise HTTPException(status_code=502, detail="Image retrieval from S3 failed.")
 
+    await tracking.images_lookup(
+        request.source_sha256, config.backend_type, len(images), len(missing)
+    )
     logger.info(
         f"IMAGES [{request.engine}] | {len(images)} found, {len(missing)} missing | "
         f"Hash: {request.source_sha256} | ClientKey: {api_key[:4]}***"

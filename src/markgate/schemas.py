@@ -38,7 +38,8 @@ class ExternalDocumentRequestHeaders(BaseModel):
 
 class S3Metadata(BaseModel):
     """
-    Metadata for S3 (_metadata.json)
+    _metadata.json written by MarkGate before 0.1.8 (no longer written: see retention/tracking.py).
+    Kept to read and purge those objects.
     """
 
     version: str
