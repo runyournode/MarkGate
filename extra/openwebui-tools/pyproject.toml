@@ -1,0 +1,23 @@
+[project]
+name = "markgate-openwebui-tools"
+version = "0.1.0"
+description = "Open WebUI tools for MarkGate (pasted into Open WebUI's Workspace > Tools; not part of the MarkGate image)."
+license = "Apache-2.0"
+requires-python = ">=3.11"
+# Runtime dependencies are provided by Open WebUI itself; listed here for local tests only.
+dependencies = [
+    "aiohttp>=3.9",
+    "pydantic>=2.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "ruff==0.15.6",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
