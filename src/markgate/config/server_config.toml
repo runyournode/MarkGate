@@ -52,6 +52,25 @@ s3_image_concurrency = 16       # Images of one document transferred to / from S
 s3_max_pool_connections = 64    # S3 client connection pool, shared by all requests
 
 # ---------------------------------------------------------------------------
+# Cache retention (see README's "Cache retention")
+# Accesses are always tracked (Redis) and flushed once a day into _retention/index.sqlite;
+# the purge only runs when retention_enabled = true. Days are UTC.
+# ---------------------------------------------------------------------------
+retention_enabled = false             # true = purge, once a day, what hasn't been requested for the periods below
+retention_dry_run = false             # true = the daily purge only reports what it would delete
+retention_doc_days = 30               # processing (content.md, metadata, own images) not requested for this long → purged
+retention_image_days = 60             # shared (content-named) images not requested for this long → purged, unless a cached processing references them
+retention_failed_days = 30            # failed_requests/ archives older than this → purged
+retention_tombstone_days = 365        # how long a purged processing is remembered (its re-processing then counts as a regret)
+retention_run_hour_utc = 3            # the daily job runs at the first check from this hour (UTC)
+retention_check_interval_s = 3600     # how often each instance checks whether the daily job is due
+retention_max_deletions_per_run = 10000   # circuit breaker: processings + image folders deleted per run
+retention_max_purge_fraction = 0.5    # circuit breaker: no purge when more than this share of the index would go (clock jump, wrong setting)
+retention_max_clock_skew_s = 300      # no purge when the Redis and S3 clocks differ by more than this
+retention_concurrency = 8             # processings / image folders purged in parallel
+# CLIENT_API_KEY_ADMIN (bearer token for /admin/*: retention run / rebuild / stats) goes in .env_secret, not here
+
+# ---------------------------------------------------------------------------
 # Failed Request Archiving
 # ---------------------------------------------------------------------------
 failed_requests_s3_prefix = "failed_requests"

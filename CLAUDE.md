@@ -61,12 +61,13 @@ documents/{sha256_hash}/
   {version}/
     content.md           # Converted Markdown
     metadata.json        # Backend-provided metadata
-    _metadata.json       # Cache hit count, timestamps
+    _metadata.json       # Older versions only (hits now go to the retention index)
     images/              # Extracted images (jpg/png)
+_retention/index.sqlite  # Retention index (SQLite), written daily by one instance
 ```
 
 ### Key Design Constraints (from AGENTS.md)
-- **Redis is used exclusively for distributed locking** — not for caching or persistence
+- **Redis holds locks, short-lived coordination state, and a write-back buffer of access dates flushed daily to S3** (cache retention, `retention/`) — every key either expires or is flushed; losing Redis loses at most the access dates since the last flush, never a wrong result. Requires `maxmemory-policy noeviction`. Not for caching or persistence
 - **S3 is the single source of truth** for all cached results
 - The proxy must be stateless except for the S3Manager/RedisManager singletons initialized at lifespan
 - Fail fast: propagate upstream errors without swallowing them

@@ -1,8 +1,15 @@
 # TODO / Known issues to revisit
 
-## Cache retention policy (purge) + cost of purges — TO BE DISCUSSED
+## Cache retention — follow-ups
 
-Design analysis, not decided yet: see [TODO_retention.md](TODO_retention.md).
+Implemented (see README's "Cache retention", `src/markgate/retention/`). Left for later:
+
+- Retention per backend / Version (keep costly VLM processings longer): global in v1.
+- Start without Redis (today `lifespan` refuses): cached documents could be served from startup.
+- Above ~10M indexed items, the daily index (one SQLite object rewritten whole) may need splitting
+  (one database per hash prefix).
+- Images asked through `POST /images` after their purge are regrets with no cost figure: the
+  client only loses the image, nothing is re-processed.
 
 ## Retry a busy backend instead of relaying its 503
 

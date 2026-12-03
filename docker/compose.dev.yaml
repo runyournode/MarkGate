@@ -41,7 +41,7 @@ services:
     container_name: markgate_dev_valkey
     expose:
       - "6379"
-    command: "valkey-server --save \"\""  # locks only, no persistence needed in dev
+    command: "valkey-server --save \"\" --maxmemory-policy noeviction"  # dev: no snapshot (a restart loses the access buffer: detected, purge delayed)
     healthcheck:
       test: "[ $$(valkey-cli ping) = 'PONG' ]"
       start_period: 5s

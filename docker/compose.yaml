@@ -27,7 +27,8 @@ services:
     networks:
       - markgate-network-internal
 
-  # Hard dependency : valkey (redis) used for locks
+  # Hard dependency : valkey (redis) used for locks, and as the buffer of cache accesses flushed
+  # daily to S3 (retention): never evict it (noeviction), snapshot it (--save)
   markgate_valkey:
     image: docker.io/valkey/valkey:9.0.1-alpine3.23
     container_name: markgate_valkey
@@ -37,7 +38,7 @@ services:
       - "6379:6379"
     volumes:
       - redis_data:/data
-    command: "valkey-server --save 60 1"
+    command: "valkey-server --save 60 1 --maxmemory-policy noeviction"
     healthcheck:
       test: "[ $$(valkey-cli ping) = 'PONG' ]"
       start_period: 5s

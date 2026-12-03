@@ -33,9 +33,13 @@ The proxy acts as:
     - Used for persistent caching of processed results
 
 - **Redis**
-    - Used exclusively as a **distributed lock**
+    - Holds locks, short-lived coordination state, and a write-back buffer of access dates
+      flushed daily to S3 by one instance (cache retention)
+    - Every key either expires or is flushed: losing Redis loses at most the access dates since
+      the last flush — a cache cost, never a wrong result
+    - Must run with `maxmemory-policy noeviction`
     - Prevents race conditions on identical processing requests
-    - Not used as a cache or datastore
+    - Not used as a cache or datastore: S3 remains the single source of truth
 
 ---
 
@@ -53,7 +57,8 @@ This service **MUST NOT**:
 
 - Perform file processing or content transformation
 - Contain backend processor logic
-- Rely on Redis for data persistence
+- Rely on Redis for data persistence (a cached result, or anything that can't be lost or rebuilt
+  without a wrong result)
 
 ---
 

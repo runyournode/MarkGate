@@ -18,6 +18,8 @@ MarkGate is compatible with the [Open WebUI](https://github.com/open-webui/open-
 - Accepts a raw file over HTTP and routes it to the appropriate backend converter
 - Returns the converted Markdown (and optionally a tar.zst archive with images and metadata)
 - Caches results in S3 by content hash — sending the same file twice never re-processes it
+- Optionally purges what hasn't been requested for a while, and measures what the cache saves
+  and what the purge costs (see [Cache retention](#cache-retention))
 - Exposes named backend endpoints, so you can run multiple backends or configurations in parallel
 
 ### Supported backends
@@ -233,7 +235,8 @@ static alias — auto-selection never causes duplicate upstream processing.
 | Route | Description |
 |---|---|
 | `GET /health` | Liveness — always 200 if the app is up |
-| `GET /health/dependencies` | Redis, S3, and upstream backend status (200 / 207 / 503) |
+| `GET /health/dependencies` | Redis, S3, and upstream backend status: 200 all healthy; 207 degraded but serving (S3 unreachable: cache bypassed; or Redis unreachable: cached documents served, new processings refused); 503 Redis unreachable with no S3 cache |
+| `/admin/retention/*` | Retention run / rebuild / stats — see [Cache retention](#cache-retention) |
 
 ### WebUI
 
@@ -292,6 +295,12 @@ All keys are case-insensitive. Environment variables take precedence over the TO
 | `redis_blocking_timeout`    | `9999999`            | Max wait for a lock before returning 504              |
 | `cancel_upstream_on_client_disconnect` | `true`           | Client gone and no other request waiting for the same document: cancel the backend call (see below) |
 
+**Redis unavailable**: a document already cached is still served (the cache is read before any
+lock); a document to process is refused with **503** `Lock service (Redis) unavailable` and
+`Retry-After: 5` (not archived as a failed request), until Redis is back. Redis holds no cached
+data: losing its data costs at most duplicate processings and the access dates of the current day
+(see [Cache retention](#cache-retention)). Run it with `maxmemory-policy noeviction`.
+
 **Client disconnects**: when a client leaves before its answer, MarkGate cancels the backend call
 (closing the connection, so foil-serve cancels its own work), logged as 499 — unless another
 request, on any instance, waits for the same processing: it then goes on and its result reaches
@@ -322,6 +331,14 @@ A 0-byte upload is rejected (422) before any backend call.
 |-------------------------|---------|--------------------------------------------------------------------|
 | `client_api_key_images` | —       | Bearer token for `POST /images` — set in `.env_secret`. Empty = always rejected. |
 
+**Admin** (`/admin/*`):
+
+| Variable / key         | Default | Description                                                        |
+|------------------------|---------|--------------------------------------------------------------------|
+| `client_api_key_admin` | —       | Bearer token for `/admin/*` — set in `.env_secret`. Empty = always rejected. |
+
+**Cache retention**: see [Cache retention](#cache-retention) for the `retention_*` keys.
+
 **WebUI**:
 
 | Variable / key | Default | Description                         |
@@ -351,6 +368,83 @@ Authorization = "Bearer ${UPSTREAM_FOIL_API_KEY}"  # MarkGate → backend
 
 `cache_id` (optional): stable S3 path key — set to the old name when renaming a backend to preserve existing cache.
 
+### Cache retention
+
+MarkGate can purge what hasn't been requested for a while, and tells what that costs. Off by
+default (`retention_enabled = false`); the access tracking and the daily index run anyway, so the
+statistics are there before you decide.
+
+**How it works**
+
+- Each request records, in Redis, the last access of its processing and of its shared images
+  folder, hit counts and durations, and (on a miss) the backend time and stored size. Nothing is
+  written to S3 on a hit. Dates come from the Redis server clock, the same for every instance.
+- Once a day (from `retention_run_hour_utc`, UTC), one instance — whichever claims the day first —
+  flushes that buffer into the index `_retention/index.sqlite` (SQLite, on S3, two daily backups
+  kept), then purges if enabled:
+  - a **processing** not requested for `retention_doc_days` (default 30): `content.md` first (the
+    hits stop at once), then its other files and its own images;
+  - **shared images** (content-named: foil, docling) not requested for `retention_image_days`
+    (default 60) — a document request counts as a request of its images. An image a cached
+    processing still references is **never** deleted;
+  - the **source** and `_aliases.json` of a file left with nothing else;
+  - `failed_requests/` archives older than `retention_failed_days`.
+- An item is only a candidate: it is skipped if its lock is held (in use) or if it was requested
+  since the flush. Several instances are fine: one job at a time (`lock:retention:run`).
+
+**Safety**
+
+| Risk | Guard |
+|---|---|
+| Wrong clock on an instance | All dates are the Redis clock; the purge also checks it against the S3 server's (`retention_max_clock_skew_s`) and that it never went back |
+| Clock jump, wrong setting | No purge when more than `retention_max_purge_fraction` (50 %) of the index would go (from 10 items; `force` lifts it, e.g. after a long idle period); at most `retention_max_deletions_per_run` per run |
+| Redis loses its data | Detected (`retention:epoch`): every entry then counts as accessed at that moment — the purge is delayed by one period, nothing is purged early |
+| Index deleted or corrupt | Restored from the newest sound backup, else rebuilt from a full listing of the cache — with the same delay |
+| Mistake in the settings | `retention_dry_run = true`: the job only reports what it would delete |
+
+**Settings** (`server_config.toml` or environment):
+
+| Key | Default | Description |
+|---|---|---|
+| `retention_enabled` | `false` | Purge once a day |
+| `retention_dry_run` | `false` | The daily purge only reports |
+| `retention_doc_days` | `30` | Processing not requested for this long → purged |
+| `retention_image_days` | `60` | Shared images not requested for this long → purged (unless referenced) |
+| `retention_failed_days` | `30` | `failed_requests/` archives older than this → purged |
+| `retention_tombstone_days` | `365` | How long a purged processing is remembered (to count its re-processing) |
+| `retention_run_hour_utc` | `3` | The daily job runs at the first check from this hour (UTC) |
+| `retention_check_interval_s` | `3600` | How often each instance checks whether the job is due |
+| `retention_max_deletions_per_run` | `10000` | Circuit breaker |
+| `retention_max_purge_fraction` | `0.5` | Circuit breaker (see above) |
+| `retention_max_clock_skew_s` | `300` | Redis / S3 clock agreement required to purge |
+| `retention_concurrency` | `8` | Items purged in parallel |
+
+**Statistics**: `GET /admin/retention/stats[?since=2027-01-01]` (or the CLI below), as of the last
+daily flush:
+
+- **cache gain**: hits, the backend time they saved (each hit saves the upstream time of its
+  processing) and the client latency (the same, minus the hit's own duration);
+- **purge cost**: *regrets* — every re-processing of a purged processing (backend time, client
+  latency, most re-processed documents) and every image asked after its purge;
+- **purge gain**: processings and image folders purged, bytes freed;
+- how long purged processings had been idle when asked again (percentiles): the retention that
+  would have avoided that share of the re-processings.
+
+**Admin** (Bearer `CLIENT_API_KEY_ADMIN`):
+
+| Route | Description |
+|---|---|
+| `POST /admin/retention/run?dry_run=&purge=&force=` | Run the job now (defaults from the settings) → 202 `run_id`, 409 if a run is in progress |
+| `POST /admin/retention/rebuild` | Rebuild the index from a full listing of the cache (history kept), then flush — nothing purged |
+| `GET /admin/retention/runs/{run_id}` | A run's report (`{"status": "running"}` meanwhile) |
+| `GET /admin/retention/stats?since=` | Statistics (dates without offset are UTC) |
+
+Or from the container: `python -m retention run [--purge] [--dry-run] [--force]`,
+`python -m retention rebuild`, `python -m retention stats [--since DATE]`.
+
+The first run (no index yet) builds the index from the existing cache — deploying the retention
+on a filled cache needs nothing else.
+
 ### S3 bucket layout
 
 ```
@@ -364,8 +458,11 @@ Authorization = "Bearer ${UPSTREAM_FOIL_API_KEY}"  # MarkGate → backend
 │           ├── 📄 content.md        # Converted Markdown (written last: its presence = cache hit)
 │           ├── 📄 metadata.json     # Backend-provided metadata
 │           ├── 📄 _images_names.txt # Images of this processing, as written in content.md (internal)
-│           ├── 📄 _metadata.json    # Cache hit count, timestamps, last filename
+│           ├── 📄 _metadata.json    # Older versions only (hits now go to the retention index)
 │           └── 📂 images/           # Images of backends without content-named images
+├── 📂 _retention/
+│   ├── 📄 index.sqlite              # Retention index (see Cache retention), written daily
+│   └── 📂 backup/                   # index-YYYY-MM-DD.sqlite, the two latest
 └── 📂 failed_requests/
     └── 📂 {timestamp}_{hash}_{backend}/
         ├── 📄 source.{ext}          # File that failed
@@ -388,9 +485,10 @@ Client (e.g., Open WebUI)
         ├── config.with_overrides(overrides)    — apply per-request query-param overrides, if any
         ├── compute_hash() + get_mime_type()    — parallel, from raw bytes
         ├── config.cache_key(version, mime)     — resolved-params signature (see below)
+        ├── tracking.touch()                    — last access, in the Redis buffer (retention)
+        ├── S3 cache hit?  ──yes──►  return cached content.md (no lock needed)
         ├── Redis lock (hash + signature)       — prevent concurrent duplicate processing
-        │
-        ├── S3 cache hit?  ──yes──►  return cached content.md
+        ├── S3 cache hit?  ──yes──►  (the request we waited for cached it)
         │
         └── no ──► call_upstream_backend()
                         │
@@ -399,8 +497,11 @@ Client (e.g., Open WebUI)
                         └── POST to backend    — foil / docling / …
                                 │
                                 ▼
-                        update_s3_processed()  — write content.md, metadata, images
-                        background_update_s3() — write source file, _aliases, _metadata
+                        update_s3_processed()  — write images, metadata, then content.md
+                        background_update_s3() — write source file, _aliases
+
+   [ daily, one instance ] retention job — flush the Redis buffer into _retention/index.sqlite,
+                           purge if enabled (retention/)
 ```
 
 `config.cache_key(version, mime)` — default: the Version's `cache_id` (or its name), same as today.
@@ -424,7 +525,9 @@ converge on one cache entry.
 | `schemas.py`             | Pydantic v2 models: request headers, `ProcessedDocument` (internal, raw image bytes), `ProcessedDocumentOut` (public, base64 images), `ResponseDocument`, `Metadata`, `ImagesRequest`/`ImagesResponse` |
 | `services.py`            | Core logic: hash + MIME detection, cache resolution, upstream call, S3 writes, header merging        |
 | `storage.py`             | `S3Manager` + `RedisManager` lifecycle, all S3 I/O helpers, `lifespan` context manager               |
-| `locking.py`             | Redis processing lock (cooperative wait, TTL renewal), registry of waiting requests, client-disconnect handling |
+| `locking.py`             | Redis processing lock (cooperative wait, TTL renewal), registry of waiting requests, client-disconnect handling, `try_lock()` |
+| `retention/`             | Cache retention: `tracking.py` (Redis buffer of accesses), `index.py` (SQLite index), `job.py` (daily flush + repair), `purge.py`, `rebuild.py`, `stats.py`, `scheduler.py` (daily trigger), `__main__.py` (CLI) |
+| `admin_routes.py`        | `/admin/retention/*` (Bearer `CLIENT_API_KEY_ADMIN`)                                                  |
 | `security.py`            | `verify_api_key()` FastAPI dependency, `make_alias_api_key_verifier()` for route alias routes, `verify_api_key_auto()` for `/auto/*` |
 | `media.py`               | libmagic MIME detection, `image_mime()`, `mime_to_ext()`, tar.zst builder                            |
 | `routing.py`             | Optional auto backend selection: `BackendSelectionContext`/`BackendSelection` contract, `load_selector()` |
@@ -434,7 +537,7 @@ converge on one cache entry.
 ### Key design decisions
 
 - **MIME type is always detected from bytes** via libmagic — the client-declared `Content-Type` is never trusted. The detected MIME is used for the S3 `ContentType`, the S3 key extension, and the upstream `Content-Type` header.
-- **Redis is used exclusively for coordination** — distributed locks and the registry of requests waiting for them (`locking.py`), not for caching or persistence. S3 is the single source of truth. Everything is shared through Redis, so several MarkGate instances can run side by side.
+- **Redis holds coordination state only** — distributed locks, the registry of requests waiting for them (`locking.py`), and the buffer of cache accesses flushed daily to S3 (`retention/tracking.py`): every key either expires or is flushed, and losing Redis's data costs at most duplicate processings and a day of access dates (detected; the purge is then delayed) — never a wrong result. No cached data in Redis: S3 is the single source of truth. Everything is shared through Redis, so several MarkGate instances can run side by side.
 - **Client auth headers are never forwarded** to upstream backends (`Authorization` is stripped). Each backend has its own credentials in `custom_headers`.
 - **Header consolidation**: upstream headers (with detected MIME overriding Content-Type) are merged with `config.custom_headers`; the config always wins on conflicts.
 - **The proxy is stateless** except for the `S3Manager`/`RedisManager` singletons initialized at lifespan.
