@@ -389,6 +389,94 @@ def test_pipe_runs_a_purge_and_reports(monkeypatch):
     assert calls[1]["dry_run"] is True and "| files that would be deleted | 3 |" in out
 
 
+class FakeRedis:
+    """The two calls the lock makes, on one shared dict (= one Redis for every instance)."""
+
+    def __init__(self, store=None, fail=False):
+        self.store = {} if store is None else store
+        self.fail = fail
+
+    async def set(self, key, value, nx=False, ex=None):
+        if self.fail:
+            raise ConnectionError("redis down")
+        assert nx and ex == mod._LOCK_TTL_S
+        if key in self.store:
+            return None
+        self.store[key] = value
+        return True
+
+    async def eval(self, script, numkeys, key, token):
+        if self.store.get(key) == token:
+            del self.store[key]
+            return 1
+        return 0
+
+
+def instance(redis):
+    """A request of an Open WebUI instance whose app.state.redis is `redis`."""
+    return types.SimpleNamespace(
+        app=types.SimpleNamespace(state=types.SimpleNamespace(redis=redis))
+    )
+
+
+def test_one_purge_at_a_time_across_instances(monkeypatch):
+    shared: dict = {}
+    seen = []
+
+    async def scenario():
+        async with mod.exclusive(instance(FakeRedis(shared))) as first:
+            seen.append(first)
+            # another instance: its own process lock is free, the Redis key is not
+            mod._running = asyncio.Lock()
+            async with mod.exclusive(instance(FakeRedis(shared))) as second:
+                seen.append(second)
+        seen.append(shared == {})
+
+    monkeypatch.setattr(mod, "_running", asyncio.Lock())
+    asyncio.run(scenario())
+    assert seen == [True, False, True], "second refused, key released after the first"
+
+
+def test_the_lock_does_not_release_a_key_taken_by_someone_else():
+    shared: dict = {}
+
+    async def scenario():
+        async with mod.exclusive(instance(FakeRedis(shared))):
+            shared[mod._lock_key()] = "expired-then-taken-by-another-instance"
+        return dict(shared)
+
+    assert asyncio.run(scenario()) == {
+        mod._lock_key(): "expired-then-taken-by-another-instance"
+    }
+
+
+def test_without_redis_or_redis_down_the_process_lock_still_holds():
+    async def scenario(request):
+        out = []
+        async with mod.exclusive(request) as a:
+            out.append(a)
+            async with mod.exclusive(request) as b:  # same process
+                out.append(b)
+        return out
+
+    for request in (None, instance(None), instance(FakeRedis(fail=True))):
+        assert asyncio.run(scenario(request)) == [True, False]
+
+
+def test_pipe_refuses_while_another_instance_purges(monkeypatch):
+    async def fake_purge(request, **kw):
+        raise AssertionError("must not run")
+
+    monkeypatch.setattr(mod, "purge", fake_purge)
+    busy = FakeRedis({mod._lock_key(): "other-instance"})
+    out = asyncio.run(
+        mod.Pipe().pipe(
+            body("purge"), __user__={"role": "admin"}, __request__=instance(busy)
+        )
+    )
+    assert out == "A MarkGate images purge is already running."
+
+
 def test_pipe_never_purges_for_tasks_or_non_admins(monkeypatch):
     async def fake_purge(request, **kw):
         raise AssertionError("must not run")

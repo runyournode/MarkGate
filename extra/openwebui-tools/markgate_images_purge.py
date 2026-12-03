@@ -1,7 +1,7 @@
 """
 title: MarkGate Images purge
 author: runyournode
-version: 0.2.0
+version: 0.2.1
 license: Apache-2.0
 required_open_webui_version: 0.13.5
 description: Pipe (a "model" without LLM) that deletes the images the MarkGate Images tool returned more than N days ago (Open WebUI keeps them as generated-image files) and repairs the chats that referenced them. Meant to be run by an Automation.
@@ -34,6 +34,11 @@ description: Pipe (a "model" without LLM) that deletes the images the MarkGate I
 #      once all its references are rewritten, through Open WebUI's DELETE /api/v1/files/{id}
 #      handler (storage, database row, chat links, vectors, `file.deleted` event).
 #
+# One purge at a time: an Automation's scheduled run starts on one instance only, but "Run now"
+# or a message to this Pipe can reach several instances at once. When Open WebUI runs with Redis
+# (several instances), a Redis key shared by the instances is taken for the run, else a lock of
+# this process only.
+#
 # Only Open WebUI's Python API is used, no SQL, on purpose: the API follows Open WebUI's schema
 # changes, and every write goes through the same code paths as Open WebUI's own (message upsert,
 # file delete handler with its storage/vector/event side effects). The price is step 1:
@@ -43,12 +48,14 @@ description: Pipe (a "model" without LLM) that deletes the images the MarkGate I
 # that ever matters, only this read should move to the ORM; writes stay on the API.
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
 import time
+import uuid
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import AsyncIterator, Iterable
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -66,6 +73,55 @@ _UPDATED_AT_MARGIN_S = 86400
 _PAGE_OVERLAP = 5
 
 _running = asyncio.Lock()
+# The Redis lock expires on its own after this: an instance that dies during a purge blocks the
+# next ones for this long at most. Far above one run (seconds for a million files).
+_LOCK_TTL_S = 3600
+# Deletes the key only if it still holds our token (it may have expired and been taken since).
+_RELEASE_SCRIPT = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end return 0"
+
+
+def _lock_key() -> str:
+    try:
+        from open_webui.env import REDIS_KEY_PREFIX
+    except ImportError:  # outside Open WebUI (tests)
+        REDIS_KEY_PREFIX = "open-webui"
+    return f"{REDIS_KEY_PREFIX}:markgate_images_purge:lock"
+
+
+@contextlib.asynccontextmanager
+async def exclusive(request: Any) -> AsyncIterator[bool]:
+    """Hold the purge lock: True when taken, False when another purge runs.
+
+    This process's lock, plus Open WebUI's Redis (`app.state.redis`, set when Open WebUI runs
+    with REDIS_URL) shared by every instance. Redis failing to answer does not block the purge:
+    a second concurrent purge only repeats the same rewrites and finds the files already gone.
+    """
+    if _running.locked():
+        yield False
+        return
+    async with _running:
+        redis = getattr(
+            getattr(getattr(request, "app", None), "state", None), "redis", None
+        )
+        token = uuid.uuid4().hex if redis is not None else None
+        if token is not None:
+            try:
+                if not await redis.set(_lock_key(), token, nx=True, ex=_LOCK_TTL_S):
+                    yield False
+                    return
+            except Exception as e:
+                log.warning(
+                    "MarkGate images purge: Redis lock unavailable, going on: %s", e
+                )
+                token = None
+        try:
+            yield True
+        finally:
+            if token is not None:
+                try:
+                    await redis.eval(_RELEASE_SCRIPT, 1, _lock_key(), token)
+                except Exception as e:  # expires on its own after _LOCK_TTL_S
+                    log.warning("MarkGate images purge: Redis lock not released: %s", e)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -476,11 +532,11 @@ class Pipe:
             return "MarkGate images purge"
         if (__user__ or {}).get("role") != "admin":
             return "Only an admin can run the MarkGate images purge."
-        if _running.locked():
-            return "A MarkGate images purge is already running."
         dry_run = bool(DRY_RUN_RE.search(_last_user_text(body)))
         valves = self.valves.model_copy()
-        async with _running:
+        async with exclusive(__request__) as acquired:
+            if not acquired:
+                return "A MarkGate images purge is already running."
             if __event_emitter__:
                 await __event_emitter__(
                     {

@@ -85,6 +85,12 @@ One run:
 Only Open WebUI's Python API is used, no SQL. Background tasks (title, tags…) never trigger a
 purge, and a non-admin calling the model gets a refusal.
 
+One purge at a time, also with several Open WebUI instances: a scheduled run starts on one
+instance only (Open WebUI claims it), and for "Run now" or a message to the model, the purge
+takes a key in Open WebUI's Redis (`REDIS_URL`) shared by the instances; a second purge answers
+"already running". Without Redis (single instance), a lock of the process does the same.
+Tested with 2 instances on Postgres + pgvector + Valkey, files on S3.
+
 Setup:
 
 1. Admin Panel → Functions → import `markgate_images_purge.py`, enable it, set its Valves:
