@@ -189,6 +189,27 @@ async def processing_lock(
             logger.warning(f"LOCK | Release failed | {lock_name} | {e!r}")
 
 
+@asynccontextmanager
+async def try_lock(lock_name: str) -> AsyncIterator[Lock | None]:
+    """Take the Redis lock `lock_name` if free (one SET NX, no wait) and hold it for the block,
+    its TTL renewed meanwhile. Yields the lock (check `await lock.owned()` before an action that
+    must not run twice), or None when someone else holds it."""
+    lock = redis_manager.client.lock(lock_name, timeout=settings.redis_lock_timeout)
+    if not await lock.acquire(blocking=False):
+        yield None
+        return
+    keep_alive = asyncio.create_task(_keep_alive(lock, lock_name))
+    try:
+        yield lock
+    finally:
+        keep_alive.cancel()
+        await asyncio.wait({keep_alive})
+        try:
+            await lock.release()
+        except Exception as e:  # lost or Redis down: the TTL frees it
+            logger.warning(f"LOCK | Release failed | {lock_name} | {e!r}")
+
+
 async def run_unless_abandoned[T](
     work: Coroutine[Any, Any, T],
     lock_name: str,

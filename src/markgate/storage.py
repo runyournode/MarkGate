@@ -2,7 +2,10 @@
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from dataclasses import dataclass
+from datetime import datetime
+from email.utils import parsedate_to_datetime
 from contextlib import asynccontextmanager, AsyncExitStack
 from typing import TYPE_CHECKING, TypeVar, Type, Any
 
@@ -108,6 +111,19 @@ async def s3_key_exists(key: str) -> bool:
         raise e
 
 
+async def s3_head_size(key: str) -> int | None:
+    """An object's size, or None if it doesn't exist."""
+    try:
+        response = await s3_manager.client.head_object(
+            Bucket=settings.s3_bucket, Key=key
+        )
+    except ClientError as e:
+        if e.response["Error"]["Code"] in ("404", "NoSuchKey"):
+            return None
+        raise
+    return response["ContentLength"]
+
+
 async def s3_get_content(key: str) -> str:
     """Retrieve a text object from S3."""
     response = await s3_manager.client.get_object(Bucket=settings.s3_bucket, Key=key)
@@ -204,6 +220,77 @@ async def s3_put_pydantic(key: str, model_item: BaseModel) -> None:
         Body=model_item.model_dump_json(),
         ContentType="application/json",
     )
+
+
+@dataclass(frozen=True)
+class S3Object:
+    key: str
+    size: int
+    last_modified: datetime
+
+
+async def s3_list(prefix: str) -> AsyncIterator[S3Object]:
+    """Every object under `prefix`, in key order (ListObjectsV2, 1000 per call)."""
+    token: str | None = None
+    while True:
+        kwargs: dict[str, Any] = {"Bucket": settings.s3_bucket, "Prefix": prefix}
+        if token:
+            kwargs["ContinuationToken"] = token
+        page = await s3_manager.client.list_objects_v2(**kwargs)
+        for item in page.get("Contents", []):
+            yield S3Object(item["Key"], item["Size"], item["LastModified"])
+        if not page.get("IsTruncated"):
+            return
+        token = page["NextContinuationToken"]
+
+
+S3_DELETE_BATCH = 1000
+"""Most keys of one DeleteObjects call (S3 limit)."""
+
+
+async def s3_delete_keys(keys: Iterable[str]) -> int:
+    """Delete `keys` (missing ones are no error), S3_DELETE_BATCH per call. Returns the number
+    of keys sent. Raises on the first key S3 failed to delete."""
+    pending = list(dict.fromkeys(keys))
+    for start in range(0, len(pending), S3_DELETE_BATCH):
+        batch = pending[start : start + S3_DELETE_BATCH]
+        response = await s3_manager.client.delete_objects(
+            Bucket=settings.s3_bucket,
+            Delete={"Objects": [{"Key": key} for key in batch], "Quiet": True},
+        )
+        if errors := response.get("Errors"):
+            first = errors[0]
+            raise RuntimeError(
+                f"S3 delete failed for {len(errors)} key(s), e.g. {first.get('Key')}: "
+                f"{first.get('Code')} {first.get('Message')}"
+            )
+    return len(pending)
+
+
+async def s3_get_bytes(key: str) -> bytes | None:
+    """An object's bytes, or None if it doesn't exist."""
+    try:
+        response = await s3_manager.client.get_object(
+            Bucket=settings.s3_bucket, Key=key
+        )
+    except ClientError as e:
+        if e.response["Error"]["Code"] in ("NoSuchKey", "404"):
+            return None
+        raise
+    async with response["Body"] as stream:
+        return await stream.read()
+
+
+async def s3_put_bytes(key: str, data: bytes, content_type: str) -> None:
+    await s3_manager.client.put_object(
+        Bucket=settings.s3_bucket, Key=key, Body=data, ContentType=content_type
+    )
+
+
+async def s3_server_time() -> datetime:
+    """The S3 server's clock (Date header of a HeadBucket response), to check ours against."""
+    response = await s3_manager.client.head_bucket(Bucket=settings.s3_bucket)
+    return parsedate_to_datetime(response["ResponseMetadata"]["HTTPHeaders"]["date"])
 
 
 # ---------------------------------------------------------------------------

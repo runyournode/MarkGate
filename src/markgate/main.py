@@ -5,6 +5,9 @@ backend_config.toml aliases), and the shared run()/response-shaping pipeline the
 in responders.py.
 """
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 from fastapi_offline import FastAPIOffline
@@ -13,9 +16,18 @@ import alias_routes
 import api
 import auto_routes
 from config.settings import settings, setup_logging
-from storage import lifespan
+from retention import scheduler
+from storage import lifespan as storage_lifespan
 
 setup_logging()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """S3 / Redis clients (storage.lifespan), then the daily retention trigger."""
+    async with storage_lifespan(app), scheduler.running():
+        yield
+
 
 app: FastAPI = FastAPIOffline(
     title="MarkGate",

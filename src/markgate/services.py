@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import hashlib
 import logging
 import re
@@ -60,6 +61,17 @@ def compute_hash(content: bytes) -> str:
 def get_lock_name(file_hash: str, signature: str) -> str:
     """Return the Redis lock key for a given file hash and cache signature."""
     return f"lock:processing:{file_hash}:{signature}"
+
+
+def images_lock_name(images_root: str) -> str:
+    """Redis lock of a shared (content-named) images folder: held while a processing writes its
+    images and _images_names.txt, and by the retention purge of that folder, so the purge never
+    deletes an image a processing is about to reference."""
+    return f"lock:images:{images_root}"
+
+
+IMAGES_LOCK_WAIT_S = 120
+"""Longest a processing waits for its images folder (purged meanwhile) before giving up caching."""
 
 
 def source_lock_name(file_hash: str) -> str:
@@ -202,7 +214,8 @@ async def update_s3_processed(
 
     content.md is written last: its presence is what makes a cache hit, so an interrupted write
     never yields a hit with missing images or metadata.
-    Must be called within the versioned Redis lock, not as a background task.
+    Must be called within the versioned Redis lock, not as a background task. Shared images and
+    their names file are written under the folder's lock too (images_lock_name).
     """
     images = processed_document.images
     names = "\n".join(images)
@@ -217,15 +230,24 @@ async def update_s3_processed(
         + len(processed_document.page_content.encode())
         + len((metadata_json or "").encode())
     )
-    if images:
-        start = time.perf_counter()
-        written = await s3_put_imgs(
-            image_keys.root, images, skip_existing=config.content_addressed_images
+    async with (
+        redis_manager.client.lock(
+            images_lock_name(image_keys.root),
+            timeout=settings.redis_lock_timeout,
+            blocking_timeout=IMAGES_LOCK_WAIT_S,
         )
-        logger.info(
-            f"CACHE [{version.value}] | WRITE images ({written} new / {len(images)}) | {(time.perf_counter() - start) * 1000:.0f} ms | File: {filename}"
-        )
-    await s3_put_content(image_keys.names_key, names, content_type="text/plain")
+        if config.content_addressed_images
+        else contextlib.nullcontext()
+    ):
+        if images:
+            start = time.perf_counter()
+            written = await s3_put_imgs(
+                image_keys.root, images, skip_existing=config.content_addressed_images
+            )
+            logger.info(
+                f"CACHE [{version.value}] | WRITE images ({written} new / {len(images)}) | {(time.perf_counter() - start) * 1000:.0f} ms | File: {filename}"
+            )
+        await s3_put_content(image_keys.names_key, names, content_type="text/plain")
 
     if metadata_json is not None:
         start = time.perf_counter()

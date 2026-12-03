@@ -22,6 +22,8 @@ os.environ.setdefault("BACKEND_CONFIG_PATH", str(_FIXTURE_BACKEND_CONFIG))
 # ---------------------------------------------------------------------------
 
 import asyncio  # noqa: E402
+from datetime import UTC, datetime, timedelta  # noqa: E402
+from email.utils import format_datetime  # noqa: E402
 from contextlib import asynccontextmanager  # noqa: E402
 
 import pytest  # noqa: E402
@@ -42,10 +44,15 @@ class FakeS3Client:
 
     def __init__(self, delay: float = 0.0):
         self.objects: dict[str, bytes] = {}
+        self.mtimes: dict[str, datetime] = {}
         self.puts: list[str] = []
+        self.deleted: list[str] = []
         self.delay = delay
         self.in_flight = 0
         self.max_in_flight = 0
+        self.page_size = 1000
+        self.clock_offset_s = 0.0
+        """The S3 server clock's offset from ours (HeadBucket's Date header)."""
 
     @asynccontextmanager
     async def _call(self):
@@ -65,12 +72,56 @@ class FakeS3Client:
     async def put_object(self, Bucket, Key, Body, **kwargs):
         async with self._call():
             self.objects[Key] = Body.encode() if isinstance(Body, str) else Body
+            self.mtimes[Key] = datetime.now(UTC)
             self.puts.append(Key)
 
     async def head_object(self, Bucket, Key):
         async with self._call():
             if Key not in self.objects:
                 raise self._missing("404")
+            return {"ContentLength": len(self.objects[Key])}
+
+    async def head_bucket(self, Bucket):
+        now = datetime.now(UTC) + timedelta(seconds=self.clock_offset_s)
+        return {
+            "ResponseMetadata": {
+                "HTTPHeaders": {"date": format_datetime(now, usegmt=True)}
+            }
+        }
+
+    async def list_objects_v2(
+        self, Bucket, Prefix="", ContinuationToken=None, **kwargs
+    ):
+        async with self._call():
+            keys = sorted(
+                k
+                for k in self.objects
+                if k.startswith(Prefix) and k > (ContinuationToken or "")
+            )
+            page, more = keys[: self.page_size], len(keys) > self.page_size
+            response = {
+                "Contents": [
+                    {
+                        "Key": k,
+                        "Size": len(self.objects[k]),
+                        "LastModified": self.mtimes.get(k, datetime.now(UTC)),
+                    }
+                    for k in page
+                ],
+                "IsTruncated": more,
+            }
+            if more:
+                response["NextContinuationToken"] = page[-1]
+            return response
+
+    async def delete_objects(self, Bucket, Delete):
+        async with self._call():
+            assert len(Delete["Objects"]) <= 1000
+            for item in Delete["Objects"]:
+                if self.objects.pop(item["Key"], None) is not None:
+                    self.deleted.append(item["Key"])
+                self.mtimes.pop(item["Key"], None)
+            return {}
 
     async def get_object(self, Bucket, Key):
         async with self._call():
@@ -84,10 +135,49 @@ class FakeS3Client:
         return {"Body": body()}
 
 
+class _NoopLock:
+    async def acquire(self, *args, **kwargs):
+        return True
+
+    async def release(self):
+        pass
+
+    async def owned(self):
+        return True
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class NoopRedis:
+    """Stands for Redis where a test doesn't exercise it: locks always free, tracking dropped,
+    any other command answers None."""
+
+    def lock(self, *args, **kwargs):
+        return _NoopLock()
+
+    def register_script(self, script):
+        async def call(*args, **kwargs):
+            return None
+
+        return call
+
+    def __getattr__(self, name):
+        async def command(*args, **kwargs):
+            return None
+
+        return command
+
+
 @pytest.fixture
 def s3(monkeypatch) -> FakeS3Client:
+    """In-memory S3, with a no-op Redis (tests needing Redis replace it after this fixture)."""
     import storage
 
     client = FakeS3Client()
     monkeypatch.setattr(storage.s3_manager, "_client", client)
+    monkeypatch.setattr(storage.redis_manager, "_client", NoopRedis())
     return client

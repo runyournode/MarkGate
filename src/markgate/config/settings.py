@@ -75,6 +75,37 @@ class Settings(BaseSettings):
     for the same processing (it then goes on, and its result is cached for them). False = the
     processing always goes to the end."""
 
+    # Cache retention (see retention/). Accesses are always tracked and flushed daily into the
+    # index (_retention/index.sqlite); the purge only runs when retention_enabled.
+    retention_enabled: bool = False
+    """Purge what hasn't been requested for the periods below, once a day."""
+    retention_dry_run: bool = False
+    """The daily purge only reports what it would delete."""
+    retention_doc_days: int = 30
+    """A processing (content.md, metadata, its own images) not requested for this long is purged."""
+    retention_image_days: int = 60
+    """Content-named images not requested for this long are purged — never those a processing
+    still in the cache references."""
+    retention_failed_days: int = 30
+    """failed_requests/ archives older than this are purged."""
+    retention_tombstone_days: int = 365
+    """How long a purged processing is remembered (to count its re-processing as a regret)."""
+    retention_run_hour_utc: int = 3
+    """The daily job runs at the first check from this hour on (UTC)."""
+    retention_check_interval_s: int = 3600
+    """How often each instance checks whether the daily job is due."""
+    retention_max_deletions_per_run: int = 10_000
+    """Circuit breaker: a purge stops after deleting this many processings + image folders."""
+    retention_max_purge_fraction: float = 0.5
+    """Circuit breaker: no purge at all when more than this share of the indexed processings (or
+    image folders) would go — what a clock jump or a wrong setting looks like."""
+    retention_max_clock_skew_s: int = 300
+    """No purge when the Redis and S3 clocks differ by more than this."""
+    retention_concurrency: int = 8
+    """Processings / image folders purged in parallel."""
+    client_api_key_admin: str = ""  # Secret — set in .env_secret
+    """Bearer token for /admin/* routes. Empty = they always reject (fail closed)."""
+
     # Error reporting
     verbose_errors: bool = False
     """When True, dependency error details (upstream body, Redis/S3 messages) are forwarded to the client. Disable in production."""
