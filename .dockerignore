@@ -4,3 +4,5 @@ src/markgate/statics/*
 !src/markgate/statics/markgate_banner.jpg
 # Not part of the image: Open WebUI tools and their own uv project
 extra/
+# Git worktrees of other branches, checked out inside the main folder
+workingtree/

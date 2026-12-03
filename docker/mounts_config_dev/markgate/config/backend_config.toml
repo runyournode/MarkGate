@@ -1,0 +1,130 @@
+# backend_config.toml — MarkGate backend configuration, DEV stack (docker/compose.dev.yaml)
+#
+# Copy of mounts_config/markgate/config/backend_config.toml without the docling backends.
+#
+# Each entry under [backends.*] declares one processing version exposed
+# on the PUT /md/{version}/process endpoint.
+#
+# API keys are referenced via ${VAR_NAME} and resolved from .env_secret
+# (or real environment variables). The application will refuse to start if any
+# referenced variable is missing.
+#
+# backend_type must match a registered handler in backends/BACKEND_HANDLERS:
+#   "foil"    — Foil-serve (raw bytes POST, optional VLM image description)
+#   "docling" — Docling-serve (multipart POST, rich OCR/layout options)
+#   "xberg"   — xberg (multipart POST to /extract; forces output_format="markdown")
+#
+# cache_id: optional stable S3 cache key. When renaming a backend entry,
+#   set cache_id to the old name to preserve existing cached results.
+#   Example: renaming "docling-v2" to "docling" → set cache_id = "docling-v2"
+#   Only used by backends whose ProcessingConfig doesn't override cache_key() (e.g. docling).
+#   "foil" derives its cache key from the resolved query params instead (see FoilConfig.cache_key()
+#   in backends/foil.py), so cache_id is a no-op there — renaming a foil Version never invalidates
+#   its cache regardless of cache_id.
+
+
+# ---------------------------------------------------------------------------
+# Foil — basic, no VLM
+# ---------------------------------------------------------------------------
+
+[backends.foil]
+description = "Foil-serve — no image description"
+backend_type = "foil"
+cache_id = "foil"
+upstream_url = "http://foil-serve:8081/v1/process"
+authorized_api_key = "${CLIENT_API_KEY_FOIL}"
+
+[backends.foil.custom_headers]
+Authorization = "Bearer ${UPSTREAM_FOIL_API_KEY}"
+
+
+# ---------------------------------------------------------------------------
+# Foil — with Ministral-3B VLM image description
+# ---------------------------------------------------------------------------
+
+[backends.foil-ministral-3-3b]
+description = "Foil-serve with Ministral-3-3B image description"
+backend_type = "foil"
+cache_id = "foil-ministral-3-3b"
+upstream_url = "http://foil-serve:8081/v1/process"
+authorized_api_key = "${CLIENT_API_KEY_FOIL_MINISTRAL_3_3B}"
+
+[backends.foil-ministral-3-3b.custom_headers]
+Authorization = "Bearer ${UPSTREAM_FOIL_API_KEY}"
+
+[backends.foil-ministral-3-3b.query_params]
+image_description_model_name = "ministral-3-3b"
+
+
+# ---------------------------------------------------------------------------
+# Foil — spreadsheets always forced through PDF+OCR
+# ---------------------------------------------------------------------------
+#
+# A preset alternative to passing ?spreadsheet_mode=ocr on PUT /md/foil/process (or /foil/process,
+# /foil/process/download). Both routes resolve to the exact same upstream call for the same file,
+# so a request via this Version and the equivalent query-param request on `foil` share one cache
+# entry and one processing lock — see FoilConfig.cache_key() in backends/foil.py. Only meaningful
+# for .xls/.xlsx/.ods inputs; a no-op for every other file type.
+
+[backends.foil-spreadsheet-ocr]
+description = "Foil-serve — spreadsheets forced through PDF+OCR, no image description"
+backend_type = "foil"
+upstream_url = "http://foil-serve:8081/v1/process"
+authorized_api_key = "${CLIENT_API_KEY_FOIL}"
+
+[backends.foil-spreadsheet-ocr.custom_headers]
+Authorization = "Bearer ${UPSTREAM_FOIL_API_KEY}"
+
+[backends.foil-spreadsheet-ocr.query_params]
+spreadsheet_mode = "ocr"
+
+
+# BELOW IS UNTESTED - DEV IN PROGRESS
+
+# ---------------------------------------------------------------------------
+# Foil — with Qwen3.5-27B VLM image description
+# ---------------------------------------------------------------------------
+
+[backends."foil-qwen-3.5-27b"]
+description = "Foil-serve with Qwen-3.5-27B (no think)"
+backend_type = "foil"
+cache_id = "foil-qwen3.5-27b"
+upstream_url = "http://foil-serve:8081/v1/process"
+authorized_api_key = "${CLIENT_API_KEY_FOIL_QWEN_3.5_27B}"
+
+[backends."foil-qwen-3.5-27b".custom_headers]
+Authorization = "Bearer ${UPSTREAM_FOIL_API_KEY}"
+
+[backends."foil-qwen-3.5-27b".query_params]
+image_description_model_name = "qwen-3.5-27b"
+
+
+
+
+# ---------------------------------------------------------------------------
+# xberg — native /extract endpoint, Markdown output forced
+# ---------------------------------------------------------------------------
+# Runs externally on the host (like foil-serve, not a docker compose service) — reached via the
+# xberg-serve host-gateway alias declared in compose.yaml's extra_hosts.
+
+[backends.xberg]
+backend_type = "xberg"
+description = "xberg — native /extract endpoint, markdown output"
+upstream_url = "http://xberg-serve:8083/extract"
+authorized_api_key = "${CLIENT_API_KEY_XBERG}"
+
+# No auth confirmed required by the current dev instance (OpenAPI securitySchemes: null) — omit
+# custom_headers for now. Uncomment if a deployment adds auth:
+# [backends.xberg.custom_headers]
+# Authorization = "Bearer ${UPSTREAM_XBERG_API_KEY}"
+
+# Light processing only: MarkGate wants raw/fast extraction, not xberg's full
+# document-understanding pipeline. disable_ocr alone guarantees no OCR regardless of ocr/
+# force_ocr (left unset). Other heavy features (chunking, structured_extraction, ner, redaction,
+# summarization, translation, page_classification, chunk_classification, captioning, qr_codes)
+# are opt-in add-ons in xberg — left unset, relying on xberg's own default of not running them.
+[backends.xberg.query_params]
+disable_ocr = true
+enable_quality_processing = false
+use_layout_for_markdown = false
+include_document_structure = false

@@ -1,0 +1,70 @@
+# Dev stack: runs the dev image (pushes to the `dev` branch publish <version>-dev) next to the
+# main stack of compose.yaml, with its own containers, network and Valkey.
+#
+#   docker compose -f docker/compose.dev.yaml up -d
+#   → API http://localhost:8090/docs — WebUI http://localhost:8090/ui/
+#
+# Backends from mounts_config_dev/ (backend_config.toml: no docling),
+# server_config.toml and .env.secret reused from mounts_config/, runtime files (logs, failed
+# requests) go to mounts_runtime_dev/.
+# Note: same S3 bucket as the main stack, so dev and main share the cache.
+
+name: markgate-dev
+
+services:
+  markgate_dev_app:
+    image: ghcr.io/runyournode/markgate:0.1.7-dev
+    container_name: markgate_dev_app
+    extra_hosts:
+      - "garage:host-gateway"
+      - "foil-serve:host-gateway"
+      - "xberg-serve:host-gateway"
+    ports:
+      - "8090:8080"
+    volumes:
+      # Config
+      - ./mounts_config_dev/markgate/config/backend_config.toml:/app/config/backend_config.toml:Z,ro
+      - ./mounts_config/markgate/config/server_config.toml:/app/config/server_config.toml:Z,ro
+      - ./mounts_config/markgate/config/.env.secret:/app/config/.env.secret:Z,ro
+      # Optional runtime
+      - ./mounts_runtime_dev/markgate/log/:/var/log/markgate/:Z
+      - ./mounts_runtime_dev/markgate/markgate_failed/:/tmp/markgate_failed:Z
+    depends_on:
+      markgate_dev_valkey:
+        condition: service_healthy
+    networks:
+      - markgate-dev-network-internal
+
+  # Hard dependency : valkey (redis) used for locks — separate from the main stack's one
+  markgate_dev_valkey:
+    image: docker.io/valkey/valkey:9.0.1-alpine3.23
+    container_name: markgate_dev_valkey
+    expose:
+      - "6379"
+    command: "valkey-server --save \"\""  # locks only, no persistence needed in dev
+    healthcheck:
+      test: "[ $$(valkey-cli ping) = 'PONG' ]"
+      start_period: 5s
+      interval: 30s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETGID
+      - SETUID
+      - DAC_OVERRIDE
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "1m"
+        max-file: "1"
+    networks:
+      markgate-dev-network-internal:
+        # server_config.toml points to redis_host = "markgate_valkey"
+        aliases:
+          - markgate_valkey
+
+networks:
+  markgate-dev-network-internal:

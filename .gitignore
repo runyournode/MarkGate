@@ -16,3 +16,12 @@ __pycache__/
 docker/mounts_runtime/**
 !docker/mounts_runtime/**/
 !docker/mounts_runtime/**/.gitkeep
+
+# Local working notes / scripts
+.claude-work/
+
+# Dev stack runtime files (logs, failed requests)
+docker/mounts_runtime_dev/
+
+# Git worktrees of other branches, checked out inside the main folder
+workingtree/
