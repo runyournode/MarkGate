@@ -1,5 +1,9 @@
 # TODO / Known issues to revisit
 
+## Cache retention policy (purge) + cost of purges — TO BE DISCUSSED
+
+Design analysis, not decided yet: see [TODO_retention.md](TODO_retention.md).
+
 ## Retry a busy backend instead of relaying its 503
 
 A foil-serve 503 + `Retry-After` (upload budget full) is now relayed with its `Retry-After`
