@@ -2,3 +2,5 @@
 src/markgate/statics/*
 !src/markgate/statics/favicon.ico
 !src/markgate/statics/markgate_banner.jpg
+# Not part of the image: Open WebUI tools and their own uv project
+extra/

@@ -19,6 +19,7 @@ from backends.utils import UpstreamProcessingError
 from config.loader import VERSION_CONFIGS
 from config.settings import settings
 from contracts import ProcessingConfig
+import doc_header
 from schemas import Metadata
 from media import get_mime_type, mime_to_ext
 from schemas import (
@@ -641,8 +642,9 @@ async def resolve_request(
     Computes the hash, logs the incoming request, schedules the S3 background
     update, and resolves the document (cache or upstream).
 
-    The response metadata is completed with `source_sha256` and `extraction_engine` (not stored:
-    both are known from the request), which a client needs to call POST /images.
+    The response is completed by _stamp_source() with `source_sha256`, `extraction_engine` and
+    `extraction_engine_conf` metadata and a doc_header line (not stored: all known from the
+    request), which a client needs to call POST /images.
 
     Returns (processed_document, from_cache, filename, file_hash, image_keys, start_time).
     Raises HTTPException on an empty file (422, before anything else), lock timeout (504) or
@@ -726,16 +728,64 @@ async def resolve_request(
         )
         raise HTTPException(status_code=status, detail=detail)
 
-    existing = processed_document.metadata.root if processed_document.metadata else {}
-    processed_document.metadata = Metadata(
-        {
-            **existing,
-            "source_sha256": file_hash,
-            "extraction_engine": config.backend_type,
-        }
-    )
+    _stamp_source(processed_document, file_hash, mime, file_content, config, version)
 
     return processed_document, from_cache, filename, file_hash, image_keys, start_time
+
+
+def _supports_image_lookup(backend_type: str) -> bool:
+    """True when a configured backend of this type serves its images through POST /images."""
+    return any(
+        cfg.backend_type == backend_type and cfg.content_addressed_images
+        for cfg in VERSION_CONFIGS.values()
+    )
+
+
+def _stamp_source(
+    processed_document: ProcessedDocument,
+    file_hash: str,
+    mime: str,
+    file_content: bytes,
+    config: ProcessingConfig,
+    version: Enum,
+) -> None:
+    """Complete the response (never the S3 cache, already written) with what identifies the
+    source document — what a client needs to call POST /images:
+
+    - metadata `source_sha256` / `extraction_engine` / `extraction_engine_conf`;
+    - a doc_header line at the top of page_content (when enabled and the Markdown references
+      content-named images).
+
+    Normally these describe this request (uploaded file's hash, this Version's backend). When the
+    upload is a Markdown file exported from MarkGate (it starts with a doc_header), they describe
+    the original document instead — its images are stored under the original's hash — and
+    `input_sha256` keeps the hash of the bytes actually received.
+    """
+    upload_header = doc_header.parse_upload(file_content, mime)
+    source = upload_header or doc_header.DocHeader(
+        file_hash, config.backend_type, version.value
+    )
+
+    existing = processed_document.metadata.root if processed_document.metadata else {}
+    metadata = {
+        **existing,
+        "source_sha256": source.source_sha256,
+        "extraction_engine": source.extraction_engine,
+    }
+    if source.extraction_engine_conf:
+        metadata["extraction_engine_conf"] = source.extraction_engine_conf
+    if source.source_sha256 != file_hash:
+        metadata["input_sha256"] = file_hash
+    processed_document.metadata = Metadata(metadata)
+
+    if (
+        settings.markdown_header
+        and _supports_image_lookup(source.extraction_engine)
+        and doc_header.has_image_refs(processed_document.page_content)
+    ):
+        processed_document.page_content = doc_header.apply(
+            processed_document.page_content, source
+        )
 
 
 async def check_backends_health() -> dict[str, tuple[str, str | None]]:

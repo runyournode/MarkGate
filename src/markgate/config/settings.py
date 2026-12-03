@@ -73,6 +73,13 @@ class Settings(BaseSettings):
     enable_ui: bool = True
     """Serve the static WebUI (webui/) on /ui."""
 
+    # Markdown header
+    markdown_header: bool = True
+    """Prefix returned Markdown with a `<!-- markgate: source_sha256=… extraction_engine=… -->`
+    line (see doc_header.py) when it references content-named images, so a client holding only
+    the Markdown (an open-webui tool, an LLM) can fetch them with POST /images. Never stored in
+    the S3 cache."""
+
     # Config paths
     backend_config_path: str = "backend_config.toml"
     """Path to backend_config.toml. Relative to CWD or absolute."""

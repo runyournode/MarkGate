@@ -232,4 +232,5 @@ class TestResolveRequestMetadata:
             "k": 1,
             "source_sha256": services.compute_hash(content),
             "extraction_engine": "foil",
+            "extraction_engine_conf": _Version().value,
         }

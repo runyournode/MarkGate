@@ -60,9 +60,31 @@ Force re-processing (bypass cache), on any of the three routes:
 PUT /md/{backend}/process?force_reprocess=true
 ```
 
-Every response's `metadata` also carries `source_sha256` (sha256 of the uploaded file) and
-`extraction_engine` (backend type, e.g. `foil`) — what a client needs to fetch images later with
-`POST /images`.
+Every response's `metadata` also carries what a client needs to fetch images later with
+`POST /images`:
+
+- `source_sha256` — sha256 of the source document (the uploaded file);
+- `extraction_engine` — backend type, e.g. `foil`, `docling`;
+- `extraction_engine_conf` — the Version that processed it, e.g. `foil-qwen-3.5-27b`;
+- `input_sha256` — only for a re-ingested MarkGate export (see below): sha256 of the bytes
+  actually received, while `source_sha256` / `extraction_engine` / `extraction_engine_conf` point
+  at the original document.
+
+#### Markdown header
+
+When the backend supports `POST /images` (`foil`, `docling`) and the Markdown references images,
+the returned `page_content` starts with one line carrying the same information, so that whoever
+only has the Markdown (an LLM, an exported `.md`) can still fetch its images:
+
+```
+<!-- markgate: source_sha256=<64 hex> extraction_engine=foil extraction_engine_conf=foil-qwen-3.5-27b — images imgs/<id> referenced below can be fetched from MarkGate (POST /images, or the open-webui MarkGate images tool) -->
+```
+
+- Added at response time, never stored in the S3 cache (`content.md` stays the backend's output).
+- A Markdown file exported from MarkGate and sent back to it (e.g. a `.md` uploaded to Open WebUI)
+  keeps its header: MarkGate reads it from the upload and reports the original document in the
+  metadata and the header, never a second header.
+- `markdown_header = false` in `server_config.toml` disables it.
 
 #### Image lookup — `POST /images`
 
@@ -84,8 +106,10 @@ Authorization: Bearer <client_api_key_images>
 - Response: `{"images": {"imgs/6f715daebc26828f.jpg": {"mime": "image/jpeg", "data": "<base64>"}}, "missing": ["imgs/0a1b2c3d4e5f6a7b.jpg"]}`
 - Auth: dedicated `client_api_key_images` (`.env_secret`); empty → always `403`.
 
-From an Open WebUI tool, the metadata of a file processed through MarkGate is stored on its
-vector-DB chunks (not on the file record):
+In Open WebUI, the metadata of a file processed through MarkGate is stored on each of its
+vector-DB chunks (not on the file record). Setting Open WebUI's
+`RAG_SOURCE_METADATA_KEYS=source_sha256,extraction_engine` (global environment variable) shows
+them to the LLM as attributes of every retrieved `<source>` tag. From an Open WebUI tool:
 
 ```python
 from open_webui.retrieval.vector.factory import VECTOR_DB_CLIENT
@@ -95,6 +119,9 @@ metadata = result.metadatas[0][0]  # {"source_sha256": "...", "extraction_engine
 ```
 
 (Not available when `BYPASS_EMBEDDING_AND_RETRIEVAL` is enabled: nothing is written to the vector DB.)
+
+A ready-made Open WebUI tool that does all of this (and hands the images to a vision model) lives in
+[`extra/openwebui-tools/`](extra/openwebui-tools/README.md) — not part of the MarkGate image.
 
 #### Per-request overrides (`foil` backends only)
 

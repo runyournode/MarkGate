@@ -56,6 +56,11 @@ failed_requests_local_dir = "/tmp/markgate_failed"
 enable_ui = true   # true = serve the browser UI on /ui (the API is unaffected)
 
 # ---------------------------------------------------------------------------
+# Markdown header
+# ---------------------------------------------------------------------------
+markdown_header = true   # true = prefix returned Markdown that references images with a "<!-- markgate: source_sha256=… extraction_engine=… -->" line (for POST /images clients; never cached)
+
+# ---------------------------------------------------------------------------
 # Config Paths
 # ---------------------------------------------------------------------------
 backend_config_path = "config/backend_config.toml"
