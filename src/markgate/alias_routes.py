@@ -16,7 +16,15 @@ from enum import Enum
 from typing import Annotated, Any
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, BackgroundTasks, Body, Depends, Header, Query
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Body,
+    Depends,
+    Header,
+    Query,
+    Request,
+)
 from fastapi.responses import Response
 
 import responders
@@ -67,6 +75,7 @@ def build_router() -> APIRouter:
         ):
             async def handler(
                 headers_data: Annotated[ExternalDocumentRequestHeaders, Header()],
+                request: Request,
                 background_tasks: BackgroundTasks,
                 api_key: Annotated[str, Depends(verify)],
                 file_content: Annotated[
@@ -83,6 +92,7 @@ def build_router() -> APIRouter:
                         file_content,
                         config,
                         force_reprocess,
+                        request=request,
                     )
                 )
 
@@ -95,6 +105,7 @@ def build_router() -> APIRouter:
         ):
             async def handler(
                 headers_data: Annotated[ExternalDocumentRequestHeaders, Header()],
+                request: Request,
                 background_tasks: BackgroundTasks,
                 api_key: Annotated[str, Depends(verify)],
                 file_content: Annotated[
@@ -111,6 +122,7 @@ def build_router() -> APIRouter:
                         file_content,
                         config,
                         force_reprocess,
+                        request=request,
                     )
                 )
 
@@ -123,6 +135,7 @@ def build_router() -> APIRouter:
         ):
             async def handler(
                 headers_data: Annotated[ExternalDocumentRequestHeaders, Header()],
+                request: Request,
                 background_tasks: BackgroundTasks,
                 api_key: Annotated[str, Depends(verify)],
                 file_content: Annotated[
@@ -139,6 +152,7 @@ def build_router() -> APIRouter:
                         file_content,
                         config,
                         force_reprocess,
+                        request=request,
                         route="DOWNLOAD",
                     )
                 )

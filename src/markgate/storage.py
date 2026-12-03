@@ -1,10 +1,13 @@
 """Storage infrastructure: S3 and Redis client lifecycle, and all S3 I/O helpers."""
 
+import asyncio
 import logging
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager, AsyncExitStack
 from typing import TYPE_CHECKING, TypeVar, Type, Any
 
 import aioboto3
+from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 from fastapi import FastAPI
 from pydantic import BaseModel
@@ -123,39 +126,66 @@ async def s3_put_content(
     )
 
 
+async def _map_bounded[I, R](
+    fn: Callable[[I], Awaitable[R]], items: Iterable[I], limit: int
+) -> list[R]:
+    """[await fn(item) for item in items], at most `limit` at a time, results in input order.
+    On the first failure the other calls are cancelled and that failure is raised (not the
+    TaskGroup's ExceptionGroup, so callers keep catching and logging a plain error)."""
+    semaphore = asyncio.Semaphore(max(1, limit))
+
+    async def bounded(item: I) -> R:
+        async with semaphore:
+            return await fn(item)
+
+    try:
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(bounded(item)) for item in items]
+    except ExceptionGroup as errors:
+        raise errors.exceptions[0] from errors
+    return [task.result() for task in tasks]
+
+
 async def s3_put_imgs(
     root_img_key: str, images: dict[str, bytes], skip_existing: bool = False
 ) -> int:
-    """Upload images as-is under root_img_key, keyed by their Markdown path. With skip_existing,
-    keys already present are left untouched (write-once, for content-named images).
-    Returns the number of images actually written."""
-    written = 0
-    for name, data in images.items():
+    """Upload images as-is under root_img_key, keyed by their Markdown path, s3_image_concurrency
+    at a time. With skip_existing, keys already present are left untouched (write-once, for
+    content-named images). Returns the number of images actually written. Returns once every
+    image is written: a caller writing content.md afterwards never exposes a missing image."""
+
+    async def put(item: tuple[str, bytes]) -> bool:
+        name, data = item
         key = f"{root_img_key}/{name}"
         if skip_existing and await s3_key_exists(key):
-            continue
+            return False
         await s3_manager.client.put_object(
             Bucket=settings.s3_bucket, Key=key, Body=data, ContentType=image_mime(name)
         )
-        written += 1
-    return written
+        return True
+
+    written = await _map_bounded(put, images.items(), settings.s3_image_concurrency)
+    return sum(written)
 
 
 async def s3_get_imgs(root_img_key: str, names: list[str]) -> dict[str, bytes]:
-    """Retrieve the named images stored under root_img_key. Names not found are left out."""
-    result: dict[str, bytes] = {}
-    for name in names:
+    """Retrieve the named images stored under root_img_key, s3_image_concurrency at a time, in
+    the order of `names`. Names not found are left out."""
+
+    async def get(name: str) -> bytes | None:
         try:
             response = await s3_manager.client.get_object(
                 Bucket=settings.s3_bucket, Key=f"{root_img_key}/{name}"
             )
         except ClientError as e:
             if e.response["Error"]["Code"] in ("NoSuchKey", "404"):
-                continue
+                return None
             raise
         async with response["Body"] as stream:
-            result[name] = await stream.read()
-    return result
+            return await stream.read()
+
+    found = await _map_bounded(get, names, settings.s3_image_concurrency)
+    return {name: data for name, data in zip(names, found) if data is not None}
 
 
 async def s3_get_pydantic(key: str, base_model: Type[T]) -> T:
@@ -236,6 +266,9 @@ async def lifespan(_app: FastAPI):
                     aws_access_key_id=settings.s3_access_key,
                     aws_secret_access_key=settings.s3_secret_key,
                     region_name=settings.s3_region,
+                    config=BotoConfig(
+                        max_pool_connections=settings.s3_max_pool_connections
+                    ),
                 )
             )
             s3_manager.client = s3_c

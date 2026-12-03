@@ -129,6 +129,14 @@ class TestClassifyUpstreamError:
             "File too large: 120 MB",
         )
 
+    @pytest.mark.parametrize("code", [503, 504])
+    def test_busy_or_timeout_relayed(self, code):
+        error = _http_error(code, {"detail": "Server busy, retry later"})
+        assert services.classify_upstream_error(error) == (
+            code,
+            "Server busy, retry later",
+        )
+
     def test_backend_5xx_becomes_502_with_backend_detail(self):
         error = _http_error(500, {"detail": "PDF conversion error: CUDA out of memory"})
         assert services.classify_upstream_error(error) == (
@@ -237,3 +245,86 @@ class TestEmptyFileRejected:
             )
         assert exc_info.value.status_code == 422
         assert "empty" in exc_info.value.detail
+
+
+def _http_error_with_headers(
+    status: int, headers: dict[str, str]
+) -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "http://foil-serve:8081/v1/process")
+    response = httpx.Response(
+        status, json={"detail": "busy"}, headers=headers, request=request
+    )
+    return httpx.HTTPStatusError(str(status), request=request, response=response)
+
+
+class TestRetryAfterAndArchiving:
+    """foil-serve 0.1.7: 503 + Retry-After = upload budget full (document innocent); 503 alone =
+    worker / LibreOffice crash; 504 = timeout (document possibly involved)."""
+
+    @pytest.mark.parametrize(
+        "value", ["30", "Wed, 21 Oct 2026 07:28:00 GMT"], ids=["seconds", "http-date"]
+    )
+    def test_retry_after_of_a_503_is_relayed(self, value):
+        error = _http_error_with_headers(503, {"Retry-After": value})
+        assert services.upstream_retry_after(error) == value
+
+    @pytest.mark.parametrize(
+        "status, headers",
+        [(503, {}), (503, {"Retry-After": "soon"}), (504, {"Retry-After": "30"})],
+        ids=["absent", "invalid", "not-a-503"],
+    )
+    def test_no_retry_after(self, status, headers):
+        error = _http_error_with_headers(status, headers)
+        assert services.upstream_retry_after(error) is None
+
+    def test_busy_backend_is_not_the_document(self):
+        error = _http_error_with_headers(503, {"Retry-After": "30"})
+        assert (
+            services.document_not_involved(error) == "backend busy (503 + Retry-After)"
+        )
+
+    def test_unreachable_backend_is_not_the_document(self):
+        request = httpx.Request("POST", "http://foil-serve:8081/v1/process")
+        for error in (
+            httpx.ConnectError("refused", request=request),
+            httpx.ConnectTimeout("t", request=request),
+        ):
+            assert services.document_not_involved(error) == "backend unreachable"
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            _http_error_with_headers(503, {}),
+            _http_error_with_headers(504, {}),
+            _http_error_with_headers(500, {}),
+            httpx.ReadTimeout("t"),
+            httpx.RemoteProtocolError("peer closed"),
+            UpstreamProcessingError("empty", status_code=422),
+        ],
+        ids=["503-crash", "504", "500", "read-timeout", "dropped", "processing-error"],
+    )
+    def test_document_possibly_involved(self, error):
+        assert services.document_not_involved(error) is None
+
+    def test_client_gets_503_with_retry_after(self, monkeypatch):
+        async def busy(**kwargs):
+            raise _http_error_with_headers(503, {"Retry-After": "30"})
+
+        monkeypatch.setattr(services, "_resolve_document", busy)
+        monkeypatch.setattr(services, "s3_is_active", lambda: False)
+        with pytest.raises(HTTPException) as caught:
+            asyncio.run(
+                services.resolve_request(
+                    ExternalDocumentRequestHeaders(
+                        **{"Content-Type": "application/pdf", "X-Filename": "f.pdf"}
+                    ),
+                    Enum("V", {"V1": "v1"}).V1,
+                    make_foil_config(),
+                    BackgroundTasks(),
+                    "key-1234",
+                    b"%PDF-1.4",
+                    False,
+                )
+            )
+        assert caught.value.status_code == 503
+        assert caught.value.headers == {"Retry-After": "30"}

@@ -15,10 +15,11 @@ import logging
 from enum import Enum
 from typing import NamedTuple
 
-from fastapi import BackgroundTasks, HTTPException
+from fastapi import BackgroundTasks, HTTPException, Request
 from fastapi.responses import Response
 
 from contracts import ProcessingConfig
+from locking import watch_disconnect
 from media import build_tar_zst
 from schemas import (
     ExternalDocumentRequestHeaders,
@@ -57,29 +58,35 @@ async def run(
     config: ProcessingConfig,
     force_reprocess: bool,
     route: str = "",
+    request: Request | None = None,
 ) -> ProcessResult:
     """Shared preamble for all process routes (base and alias): delegate to resolve_request()
     with an already-resolved config. Base routes (api.py) resolve it as
     `VERSION_CONFIGS[version].with_overrides(overrides)` right before calling this; alias routes
     (alias_routes.py) pass their pre-resolved ResolvedAlias.config instead — same resolution,
-    just computed once at startup rather than per request."""
-    (
-        processed_document,
-        from_cache,
-        filename,
-        _,
-        image_keys,
-        start_time,
-    ) = await resolve_request(
-        headers_data,
-        version,
-        config,
-        background_tasks,
-        api_key,
-        file_content,
-        force_reprocess,
-        route=route,
-    )
+    just computed once at startup rather than per request.
+
+    `request` (the route's, body already read) is watched for a client disconnect while the
+    document is resolved: see locking.run_unless_abandoned."""
+    async with watch_disconnect(request) as disconnected:
+        (
+            processed_document,
+            from_cache,
+            filename,
+            _,
+            image_keys,
+            start_time,
+        ) = await resolve_request(
+            headers_data,
+            version,
+            config,
+            background_tasks,
+            api_key,
+            file_content,
+            force_reprocess,
+            route=route,
+            disconnected=disconnected,
+        )
     return ProcessResult(
         processed_document, from_cache, filename, image_keys, version, start_time
     )

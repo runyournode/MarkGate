@@ -64,6 +64,16 @@ class Settings(BaseSettings):
 
     # Cache
     s3_cache_enabled: bool = True
+    s3_image_concurrency: int = 16
+    """Images of one document uploaded to / downloaded from S3 in parallel."""
+    s3_max_pool_connections: int = 64
+    """HTTP connections the S3 client keeps, shared by all requests (botocore default: 10)."""
+
+    # Client disconnects
+    cancel_upstream_on_client_disconnect: bool = True
+    """Cancel the backend call of a request whose client is gone, unless another request waits
+    for the same processing (it then goes on, and its result is cached for them). False = the
+    processing always goes to the end."""
 
     # Error reporting
     verbose_errors: bool = False

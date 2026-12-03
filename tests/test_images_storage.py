@@ -2,14 +2,10 @@
 _images_names.txt round-trip, and the response metadata a client needs for POST /images."""
 
 import asyncio
-from contextlib import asynccontextmanager
 
-import pytest
-from botocore.exceptions import ClientError
 from fastapi import BackgroundTasks
 
 import services
-import storage
 from backends.foil import FoilConfig
 from backends.xberg import XbergConfig
 from schemas import ExternalDocumentRequestHeaders, Metadata, ProcessedDocument
@@ -35,51 +31,6 @@ def make_xberg_config() -> XbergConfig:
         upstream_url="http://xberg-serve:8083/extract",
         authorized_api_key="key",
     )
-
-
-class _Body:
-    def __init__(self, data: bytes):
-        self._data = data
-
-    async def read(self) -> bytes:
-        return self._data
-
-
-class FakeS3Client:
-    """In-memory stand-in for the aiobotocore S3 client, recording write order."""
-
-    def __init__(self):
-        self.objects: dict[str, bytes] = {}
-        self.puts: list[str] = []
-
-    @staticmethod
-    def _missing(code: str) -> ClientError:
-        return ClientError({"Error": {"Code": code}}, "op")
-
-    async def put_object(self, Bucket, Key, Body, **kwargs):
-        self.objects[Key] = Body.encode() if isinstance(Body, str) else Body
-        self.puts.append(Key)
-
-    async def head_object(self, Bucket, Key):
-        if Key not in self.objects:
-            raise self._missing("404")
-
-    async def get_object(self, Bucket, Key):
-        if Key not in self.objects:
-            raise self._missing("NoSuchKey")
-
-        @asynccontextmanager
-        async def body():
-            yield _Body(self.objects[Key])
-
-        return {"Body": body()}
-
-
-@pytest.fixture
-def s3(monkeypatch) -> FakeS3Client:
-    client = FakeS3Client()
-    monkeypatch.setattr(storage.s3_manager, "_client", client)
-    return client
 
 
 class TestBuildS3Keys:
@@ -234,3 +185,60 @@ class TestResolveRequestMetadata:
             "extraction_engine": "foil",
             "extraction_engine_conf": _Version().value,
         }
+
+
+class TestParallelImageTransfers:
+    """s3_put_imgs / s3_get_imgs run s3_image_concurrency calls at a time, keep the order of
+    the names, and fail with the first plain error (not an ExceptionGroup)."""
+
+    @staticmethod
+    def _images(n: int) -> dict[str, bytes]:
+        return {f"imgs/{i:016x}.jpg": f"img{i}".encode() for i in range(n)}
+
+    def test_uploads_are_bounded_by_the_concurrency_setting(self, s3, monkeypatch):
+        import storage
+
+        monkeypatch.setattr(storage.settings, "s3_image_concurrency", 4)
+        s3.delay = 0.01
+        written = asyncio.run(storage.s3_put_imgs("root", self._images(20)))
+        assert written == 20
+        assert s3.max_in_flight == 4
+
+    def test_downloads_keep_the_names_order_and_skip_missing(self, s3, monkeypatch):
+        import storage
+
+        monkeypatch.setattr(storage.settings, "s3_image_concurrency", 8)
+        images = self._images(30)
+        asyncio.run(storage.s3_put_imgs("root", images))
+        del s3.objects["root/imgs/0000000000000003.jpg"]
+        s3.delay = 0.005
+        names = list(reversed(images))
+        got = asyncio.run(storage.s3_get_imgs("root", names))
+        assert list(got) == [n for n in names if n != "imgs/0000000000000003.jpg"]
+        assert got["imgs/0000000000000005.jpg"] == b"img5"
+        assert 1 < s3.max_in_flight <= 8
+
+    def test_first_error_is_raised_as_is(self, s3, monkeypatch):
+        import storage
+
+        async def failing_put(**kwargs):
+            raise RuntimeError("S3 down")
+
+        monkeypatch.setattr(s3, "put_object", failing_put)
+        try:
+            asyncio.run(storage.s3_put_imgs("root", self._images(5)))
+        except RuntimeError as e:
+            assert str(e) == "S3 down"
+        else:
+            raise AssertionError("no error raised")
+
+    def test_content_md_still_written_after_every_image(self, s3, monkeypatch):
+        import storage
+
+        monkeypatch.setattr(storage.settings, "s3_image_concurrency", 16)
+        s3.delay = 0.002
+        images = self._images(40)
+        _store(make_foil_config(), "foil", images)
+        content = f"documents/{SHA}/foil/content.md"
+        assert s3.puts[-1] == content
+        assert all(f"documents/{SHA}/foil/{name}" in s3.objects for name in images)

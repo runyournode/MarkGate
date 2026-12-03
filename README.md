@@ -280,14 +280,27 @@ All keys are case-insensitive. Environment variables take precedence over the TO
 | `s3_access_key` / `s3_secret_key` | —                       | Credentials — set in `.env_secret`      |
 | `s3_bucket`                       | `markgate-cache`        | Bucket name                             |
 | `s3_cache_enabled`                | `true`                  | Set `false` to disable caching entirely |
+| `s3_image_concurrency`            | `16`                    | Images of one document transferred to / from S3 in parallel |
+| `s3_max_pool_connections`         | `64`                    | S3 client connection pool, shared by all requests |
 
 **Redis / Valkey**:
 
 | Variable / key              | Default              | Description                                           |
 |-----------------------------|----------------------|-------------------------------------------------------|
 | `redis_host` / `redis_port` | `localhost` / `6379` | Connection                                            |
-| `redis_lock_timeout`        | `300`                | Lock TTL in seconds (auto-extended during processing) |
+| `redis_lock_timeout`        | `300`                | Lock TTL in seconds, renewed every third of it while held (the lock of a dead instance expires on its own) |
 | `redis_blocking_timeout`    | `9999999`            | Max wait for a lock before returning 504              |
+| `cancel_upstream_on_client_disconnect` | `true`           | Client gone and no other request waiting for the same document: cancel the backend call (see below) |
+
+**Client disconnects**: when a client leaves before its answer, MarkGate cancels the backend call
+(closing the connection, so foil-serve cancels its own work), logged as 499 — unless another
+request, on any instance, waits for the same processing: it then goes on and its result reaches
+them through the cache. Waiting requests register in Redis (`waiters:<lock name>`, entries with
+their own expiry); a request that leaves while waiting just gives up. The result write to S3 is
+never cancelled, and an abandoned request is never archived.
+Set `cancel_upstream_on_client_disconnect = false` when clients may leave and retry (e.g. a proxy
+timeout shorter than the processing): each retry would otherwise cancel the previous attempt and
+a long document never completes; the processing then always finishes and fills the cache.
 
 **Error reporting**:
 
@@ -295,11 +308,13 @@ All keys are case-insensitive. Environment variables take precedence over the TO
 |------------------|---------|-------------------------------------------------------------------------------|
 | `verbose_errors` | `false` | Append the raw upstream error and response body to the client message. When `false`, the client still gets the backend's reason (URLs redacted) and the short hash of the `failed_requests/` archive  |
 
-Upstream failures: a backend 400/413/415/422 (the document is at fault) is relayed with the same status;
+Upstream failures: a backend 400/413/415/422 (the document is at fault) is relayed with the same status,
+and so are 503 (backend busy, with its `Retry-After`, or a worker crashed) and 504 (backend timeout);
 an empty document is a 422; any other backend error is a 502 (504 on timeout). Whatever `verbose_errors`
 says, the full details (backend payload or response body, traceback, what the client got) are archived
-in `failed_requests/<timestamp>_<hash12>_<version>/error.json`. A 0-byte upload is rejected (422) before
-any backend call.
+in `failed_requests/<timestamp>_<hash12>_<version>/error.json` — except when the document is not
+involved: a 503 *with* `Retry-After` (foil-serve's upload budget is full) or a backend never reached.
+A 0-byte upload is rejected (422) before any backend call.
 
 **Image lookup** (`POST /images`):
 
@@ -409,6 +424,7 @@ converge on one cache entry.
 | `schemas.py`             | Pydantic v2 models: request headers, `ProcessedDocument` (internal, raw image bytes), `ProcessedDocumentOut` (public, base64 images), `ResponseDocument`, `Metadata`, `ImagesRequest`/`ImagesResponse` |
 | `services.py`            | Core logic: hash + MIME detection, cache resolution, upstream call, S3 writes, header merging        |
 | `storage.py`             | `S3Manager` + `RedisManager` lifecycle, all S3 I/O helpers, `lifespan` context manager               |
+| `locking.py`             | Redis processing lock (cooperative wait, TTL renewal), registry of waiting requests, client-disconnect handling |
 | `security.py`            | `verify_api_key()` FastAPI dependency, `make_alias_api_key_verifier()` for route alias routes, `verify_api_key_auto()` for `/auto/*` |
 | `media.py`               | libmagic MIME detection, `image_mime()`, `mime_to_ext()`, tar.zst builder                            |
 | `routing.py`             | Optional auto backend selection: `BackendSelectionContext`/`BackendSelection` contract, `load_selector()` |
@@ -418,11 +434,11 @@ converge on one cache entry.
 ### Key design decisions
 
 - **MIME type is always detected from bytes** via libmagic — the client-declared `Content-Type` is never trusted. The detected MIME is used for the S3 `ContentType`, the S3 key extension, and the upstream `Content-Type` header.
-- **Redis is used exclusively for distributed locking** — not for caching or persistence. S3 is the single source of truth.
+- **Redis is used exclusively for coordination** — distributed locks and the registry of requests waiting for them (`locking.py`), not for caching or persistence. S3 is the single source of truth. Everything is shared through Redis, so several MarkGate instances can run side by side.
 - **Client auth headers are never forwarded** to upstream backends (`Authorization` is stripped). Each backend has its own credentials in `custom_headers`.
 - **Header consolidation**: upstream headers (with detected MIME overriding Content-Type) are merged with `config.custom_headers`; the config always wins on conflicts.
 - **The proxy is stateless** except for the `S3Manager`/`RedisManager` singletons initialized at lifespan.
-- **Fail fast**: upstream errors are propagated to the client (502), artifacts saved to `failed_requests/` for debugging.
+- **Fail fast**: upstream errors are propagated to the client (see "Upstream failures"), artifacts saved to `failed_requests/` for debugging.
 - **Backends are TOML-driven**: `Version` enum and `VERSION_CONFIGS` are built dynamically at startup from `backend_config.toml` — no code change needed to add or rename a backend.
 
 ### Adding a new backend

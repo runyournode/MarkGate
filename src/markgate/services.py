@@ -5,6 +5,7 @@ import re
 import time
 import traceback
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from enum import Enum
 from pathlib import Path as FilePath
 from typing import Any, NamedTuple
@@ -20,6 +21,7 @@ from config.loader import VERSION_CONFIGS
 from config.settings import settings
 from contracts import ProcessingConfig
 import doc_header
+from locking import ClientDisconnected, processing_lock, run_unless_abandoned
 from schemas import Metadata
 from media import get_mime_type, mime_to_ext
 from schemas import (
@@ -283,8 +285,10 @@ def upstream_error_details(error: Exception) -> dict[str, Any] | None:
 
 
 # Backend 4xx about the document itself, relayed as is: retrying is pointless, it's not an outage.
-# Any other backend status (5xx, and 401/403/404 = MarkGate's own credentials/URL) becomes a 502.
-_RELAYED_UPSTREAM_STATUSES = frozenset({400, 413, 415, 422})
+# 503 (backend busy or a worker crashed) and 504 (backend timeout) are relayed too, 503 with the
+# backend's Retry-After. Any other backend status (500/502, and 401/403/404 = MarkGate's own
+# credentials/URL) becomes a 502.
+_RELAYED_UPSTREAM_STATUSES = frozenset({400, 413, 415, 422, 503, 504})
 _MAX_CLIENT_REASON_CHARS = 500
 _URL = re.compile(r"https?://\S+")
 
@@ -325,6 +329,36 @@ def classify_upstream_error(error: Exception) -> tuple[int, str]:
     if isinstance(error, httpx.TransportError):
         return 502, "the backend is unreachable"
     return 502, "internal error"
+
+
+def upstream_retry_after(error: Exception) -> str | None:
+    """The backend's Retry-After of a 503 (delay in seconds or HTTP date), else None."""
+    if not (
+        isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 503
+    ):
+        return None
+    value = error.response.headers.get("retry-after", "").strip()
+    if value.isdigit():
+        return value
+    try:
+        parsedate_to_datetime(value)
+    except TypeError, ValueError:
+        return None
+    return value
+
+
+def document_not_involved(error: Exception) -> str | None:
+    """Why a failure owes nothing to the document (then it isn't archived), else None.
+
+    Only two cases are certain: the backend refused for load (foil-serve's upload budget: 503
+    *with* Retry-After), or was never reached. A 503 without Retry-After (worker / LibreOffice
+    crash) or a 504 (timeout) may come from the document itself: archived.
+    """
+    if upstream_retry_after(error) is not None:
+        return "backend busy (503 + Retry-After)"
+    if isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout)):
+        return "backend unreachable"
+    return None
 
 
 def upstream_failure_detail(
@@ -465,16 +499,15 @@ async def get_images_by_name(
 # ---------------------------------------------------------------------------
 
 
-async def _keep_lock_alive(lock, interval: float) -> None:
-    """Extend the lock TTL periodically to prevent expiration during long upstream calls.
-    Runs until canceled. Stops silently if the lock is already lost.
-    """
-    while True:
-        await asyncio.sleep(interval)
-        try:
-            await lock.extend(lock.timeout, replace_ttl=True)
-        except Exception:
-            return
+_background_tasks: set[asyncio.Task] = set()
+
+
+def _spawn(coro) -> None:
+    """Fire-and-forget `coro`, keeping a reference until it ends (asyncio only keeps weak ones:
+    an unreferenced task can be garbage-collected before it finishes)."""
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
 
 
 async def _resolve_document(
@@ -489,20 +522,20 @@ async def _resolve_document(
     image_keys: ImageKeys,
     lock_name: str,
     force_reprocess: bool,
+    disconnected: asyncio.Event | None = None,
 ) -> tuple[ProcessedDocument, bool]:
-    """Resolve a document from cache or by calling the upstream backend.
+    """Resolve a document from cache or by calling the upstream backend, within the processing
+    lock (see locking.py), held until the result is written to S3.
 
     Returns (ProcessedDocument, from_cache).
     On cache hit, ProcessedDocument.images is always empty — use gather_images() if images are needed.
-    On upstream failure, saves artifacts to failed_requests/ in S3 then re-raises.
+    On upstream failure, saves artifacts to failed_requests/ in S3 (unless the document isn't
+    involved, see document_not_involved) then re-raises.
+    Raises ClientDisconnected when `disconnected` is set and nobody else waits for this
+    processing (see locking.run_unless_abandoned); the S3 write itself is never cancelled.
     """
-    lock = redis_manager.client.lock(
-        lock_name,
-        timeout=settings.redis_lock_timeout,
-        blocking_timeout=settings.redis_blocking_timeout,
-        raise_on_release_error=False,
-    )
-    async with lock:
+    disconnected = disconnected or asyncio.Event()
+    async with processing_lock(lock_name, disconnected):
         s3_ok = s3_is_active()
 
         if s3_ok and not force_reprocess:
@@ -541,34 +574,38 @@ async def _resolve_document(
         )
 
         upstream_start = time.perf_counter()
-        extend_interval = max(10.0, settings.redis_lock_timeout / 2)
-        extender = asyncio.create_task(_keep_lock_alive(lock, extend_interval))
         try:
-            processed_document = await call_upstream_backend(
-                config=config,
-                file_content=file_content,
-                headers=upstream_headers,
-                filename=filename,
-            )
-        except Exception as e:
-            upstream_duration_ms = (time.perf_counter() - upstream_start) * 1000
-            asyncio.create_task(
-                save_failed_request(
+            processed_document = await run_unless_abandoned(
+                call_upstream_backend(
+                    config=config,
                     file_content=file_content,
+                    headers=upstream_headers,
                     filename=filename,
-                    file_hash=file_hash,
-                    version=version,
-                    error=e,
-                    upstream_duration_ms=upstream_duration_ms,
-                )
+                ),
+                lock_name,
+                disconnected,
+                label=f"[{version.value}] | File: {filename}",
             )
+        except ClientDisconnected:
             raise
-        finally:
-            extender.cancel()
-            try:
-                await extender
-            except asyncio.CancelledError:
-                pass
+        except Exception as e:
+            if reason := document_not_involved(e):
+                logger.info(
+                    f"FAIL [{version.value}] | Not archived: {reason} | File: {filename}"
+                )
+            else:
+                _spawn(
+                    save_failed_request(
+                        file_content=file_content,
+                        filename=filename,
+                        file_hash=file_hash,
+                        version=version,
+                        error=e,
+                        upstream_duration_ms=(time.perf_counter() - upstream_start)
+                        * 1000,
+                    )
+                )
+            raise
 
         upstream_duration = (time.perf_counter() - upstream_start) * 1000
 
@@ -633,6 +670,7 @@ async def resolve_request(
     file_content: bytes,
     force_reprocess: bool,
     route: str = "",
+    disconnected: asyncio.Event | None = None,
 ) -> tuple[ProcessedDocument, bool, str, str, ImageKeys, float]:
     """Shared preamble for all process routes.
 
@@ -647,8 +685,9 @@ async def resolve_request(
     request), which a client needs to call POST /images.
 
     Returns (processed_document, from_cache, filename, file_hash, image_keys, start_time).
-    Raises HTTPException on an empty file (422, before anything else), lock timeout (504) or
-    upstream failure (status from classify_upstream_error).
+    Raises HTTPException on an empty file (422, before anything else), lock timeout (504),
+    upstream failure (status from classify_upstream_error, with the backend's Retry-After) or
+    client gone (499, see locking.run_unless_abandoned; `disconnected` is set by the caller).
     """
     start_time = time.perf_counter()
 
@@ -705,7 +744,14 @@ async def resolve_request(
             image_keys=image_keys,
             lock_name=lock_name,
             force_reprocess=force_reprocess,
+            disconnected=disconnected,
         )
+    except ClientDisconnected:
+        duration = (time.perf_counter() - start_time) * 1000
+        logger.warning(
+            f"REQ [{version.value}]{label} | CLIENT DISCONNECTED - abandoned | File: {filename} | Hash: {file_hash} | Duration: {duration:.0f} ms"
+        )
+        raise HTTPException(status_code=499, detail="Client closed the request")
     except redis.exceptions.LockError as e:
         duration = (time.perf_counter() - start_time) * 1000
         logger.error(
@@ -726,7 +772,12 @@ async def resolve_request(
                 else ""
             )
         )
-        raise HTTPException(status_code=status, detail=detail)
+        retry_after = upstream_retry_after(e)
+        raise HTTPException(
+            status_code=status,
+            detail=detail,
+            headers={"Retry-After": retry_after} if retry_after else None,
+        )
 
     _stamp_source(processed_document, file_hash, mime, file_content, config, version)
 

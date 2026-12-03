@@ -22,6 +22,7 @@ from fastapi import (
     Header,
     HTTPException,
     Query,
+    Request,
 )
 from fastapi.responses import JSONResponse, FileResponse, Response
 
@@ -62,6 +63,7 @@ STATICS_DIR: Path = Path(__file__).resolve().parent / "statics"
 async def process_document(
     headers_data: Annotated[ExternalDocumentRequestHeaders, Header()],
     version: Version,
+    request: Request,
     background_tasks: BackgroundTasks,
     api_key: Annotated[str, Depends(verify_api_key)],
     file_content: Annotated[bytes, Body(media_type="application/octet-stream")],
@@ -81,6 +83,7 @@ async def process_document(
             file_content,
             config,
             force_reprocess,
+            request=request,
         )
     )
 
@@ -92,6 +95,7 @@ async def process_document(
 async def process_document_with_images(
     headers_data: Annotated[ExternalDocumentRequestHeaders, Header()],
     version: Version,
+    request: Request,
     background_tasks: BackgroundTasks,
     api_key: Annotated[str, Depends(verify_api_key)],
     file_content: Annotated[bytes, Body(media_type="application/octet-stream")],
@@ -109,6 +113,7 @@ async def process_document_with_images(
             file_content,
             config,
             force_reprocess,
+            request=request,
         )
     )
 
@@ -123,6 +128,7 @@ async def process_document_with_images(
 async def process_document_download(
     headers_data: Annotated[ExternalDocumentRequestHeaders, Header()],
     version: Version,
+    request: Request,
     background_tasks: BackgroundTasks,
     api_key: Annotated[str, Depends(verify_api_key)],
     file_content: Annotated[bytes, Body(media_type="application/octet-stream")],
@@ -140,6 +146,7 @@ async def process_document_download(
             file_content,
             config,
             force_reprocess,
+            request=request,
             route="DOWNLOAD",
         )
     )

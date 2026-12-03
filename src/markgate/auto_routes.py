@@ -29,6 +29,7 @@ from fastapi import (
     Header,
     HTTPException,
     Query,
+    Request,
 )
 from fastapi.responses import Response
 
@@ -101,6 +102,7 @@ def build_router() -> APIRouter | None:
     async def process_document_auto(
         resolution: Annotated[AutoResolution, Depends(resolve_auto_selection)],
         api_key: Annotated[str, Depends(verify_api_key_auto)],
+        request: Request,
         background_tasks: BackgroundTasks,
         response: Response,
         force_reprocess: bool = Query(False),
@@ -118,6 +120,7 @@ def build_router() -> APIRouter | None:
             resolution.file_content,
             config,
             force_reprocess,
+            request=request,
             route="AUTO",
         )
         response.headers["X-Resolved-Backend"] = version.value
@@ -127,6 +130,7 @@ def build_router() -> APIRouter | None:
     async def process_document_with_images_auto(
         resolution: Annotated[AutoResolution, Depends(resolve_auto_selection)],
         api_key: Annotated[str, Depends(verify_api_key_auto)],
+        request: Request,
         background_tasks: BackgroundTasks,
         response: Response,
         force_reprocess: bool = Query(False),
@@ -144,6 +148,7 @@ def build_router() -> APIRouter | None:
             resolution.file_content,
             config,
             force_reprocess,
+            request=request,
         )
         response.headers["X-Resolved-Backend"] = version.value
         return await responders.as_json_with_images(result)
@@ -158,6 +163,7 @@ def build_router() -> APIRouter | None:
     async def process_document_download_auto(
         resolution: Annotated[AutoResolution, Depends(resolve_auto_selection)],
         api_key: Annotated[str, Depends(verify_api_key_auto)],
+        request: Request,
         background_tasks: BackgroundTasks,
         force_reprocess: bool = Query(False),
     ) -> Response:
@@ -174,6 +180,7 @@ def build_router() -> APIRouter | None:
             resolution.file_content,
             config,
             force_reprocess,
+            request=request,
             route="AUTO/DOWNLOAD",
         )
         archive_response = await responders.as_archive(result)
