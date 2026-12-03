@@ -98,7 +98,9 @@ async def get_stats(
         raise HTTPException(status_code=404, detail="No retention index yet.")
     try:
         if since is not None and since.tzinfo is None:
-            since = since.replace(tzinfo=UTC)  # UTC everywhere, never the server's local time
+            since = since.replace(
+                tzinfo=UTC
+            )  # UTC everywhere, never the server's local time
         return stats.compute(index, since.timestamp() if since else None)
     finally:
         index.close()
