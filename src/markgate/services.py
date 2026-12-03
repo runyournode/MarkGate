@@ -139,85 +139,94 @@ async def background_update_s3(
     lock_name_unversioned: str = f"lock:uploading_source_file:{file_hash}"
     lock_name_versioned: str = get_lock_name(file_hash, signature)
 
-    async with (
-        redis_manager.client.lock(
-            lock_name_unversioned,
-            timeout=settings.redis_lock_timeout,
-            blocking_timeout=settings.redis_blocking_timeout,
-        ),
-        redis_manager.client.lock(
-            lock_name_versioned,
-            timeout=settings.redis_lock_timeout,
-            blocking_timeout=settings.redis_blocking_timeout,
-        ),
-    ):
-        step = "unknown"
-        try:
-            # Upload source file to S3 if new hash
-            step = "source upload"
-            if not await s3_key_exists(source_key):
-                start_time = time.perf_counter()
-                logger.info(
-                    f"BG [{version.value}] | Uploading source file: {filename} | Hash: {file_hash}"
-                )
-                await s3_manager.client.put_object(
-                    Bucket=settings.s3_bucket,
-                    Key=source_key,
-                    Body=content,
-                    ContentType=mime,
-                    Metadata={"original_name": quote(filename)},
-                    ContentDisposition=f"attachment; filename*=UTF-8''{quote(filename)}",
-                )
-                duration = (time.perf_counter() - start_time) * 1000
-                logger.info(
-                    f"BG [{version.value}] | Uploaded to S3 | Duration: {duration:.2f}ms | File: {filename} | Hash: {file_hash}"
-                )
-
-            # Create / Update _aliases file
-            step = "aliases update"
-            if await s3_key_exists(alias_key):
-                aliases = await s3_get_pydantic(alias_key, S3FileAliases)
-
-                if filename not in aliases.filenames:
-                    logger.debug(
-                        f"BG [{version.value}] | Adding alias | File: {filename}"
+    try:
+        async with (
+            redis_manager.client.lock(
+                lock_name_unversioned,
+                timeout=settings.redis_lock_timeout,
+                blocking_timeout=settings.redis_blocking_timeout,
+            ),
+            redis_manager.client.lock(
+                lock_name_versioned,
+                timeout=settings.redis_lock_timeout,
+                blocking_timeout=settings.redis_blocking_timeout,
+            ),
+        ):
+            step = "unknown"
+            try:
+                # Upload source file to S3 if new hash
+                step = "source upload"
+                if not await s3_key_exists(source_key):
+                    start_time = time.perf_counter()
+                    logger.info(
+                        f"BG [{version.value}] | Uploading source file: {filename} | Hash: {file_hash}"
                     )
-                    aliases.filenames.append(filename)
-                    await s3_put_pydantic(alias_key, aliases)
-            else:
-                logger.debug(
-                    f"BG [{version.value}] | Creating new alias file | File: {filename}"
-                )
-                new_aliases = S3FileAliases(file_hash=file_hash, filenames=[filename])
-                await s3_put_pydantic(alias_key, new_aliases)
+                    await s3_manager.client.put_object(
+                        Bucket=settings.s3_bucket,
+                        Key=source_key,
+                        Body=content,
+                        ContentType=mime,
+                        Metadata={"original_name": quote(filename)},
+                        ContentDisposition=f"attachment; filename*=UTF-8''{quote(filename)}",
+                    )
+                    duration = (time.perf_counter() - start_time) * 1000
+                    logger.info(
+                        f"BG [{version.value}] | Uploaded to S3 | Duration: {duration:.2f}ms | File: {filename} | Hash: {file_hash}"
+                    )
 
-            # Create / Update _metadata file
-            step = "_metadata update"
-            if await s3_key_exists(cache_meta_key):
-                logger.debug(
-                    f"BG [{version.value}] | Updating _metadata | Hash: {file_hash}"
-                )
-                meta = await s3_get_pydantic(cache_meta_key, S3Metadata)
-                meta.last_hit_at = now
-                meta.hit_count += 1
-                meta.last_filename_used = filename
-            else:
-                logger.debug(
-                    f"BG [{version.value}] | Creating _metadata | Hash: {file_hash}"
-                )
-                meta = S3Metadata(
-                    version=version.value,
-                    created_at=now,
-                    last_hit_at=now,
-                    hit_count=1,
-                    last_filename_used=filename,
-                )
-            await s3_put_pydantic(cache_meta_key, meta)
+                # Create / Update _aliases file
+                step = "aliases update"
+                if await s3_key_exists(alias_key):
+                    aliases = await s3_get_pydantic(alias_key, S3FileAliases)
 
-        except Exception as e:
-            logger.error(
-                f"BG [{version.value}] | ERROR during {step} | Hash: {file_hash} | File: {filename} | Error: {e}"
-            )
+                    if filename not in aliases.filenames:
+                        logger.debug(
+                            f"BG [{version.value}] | Adding alias | File: {filename}"
+                        )
+                        aliases.filenames.append(filename)
+                        await s3_put_pydantic(alias_key, aliases)
+                else:
+                    logger.debug(
+                        f"BG [{version.value}] | Creating new alias file | File: {filename}"
+                    )
+                    new_aliases = S3FileAliases(
+                        file_hash=file_hash, filenames=[filename]
+                    )
+                    await s3_put_pydantic(alias_key, new_aliases)
+
+                # Create / Update _metadata file
+                step = "_metadata update"
+                if await s3_key_exists(cache_meta_key):
+                    logger.debug(
+                        f"BG [{version.value}] | Updating _metadata | Hash: {file_hash}"
+                    )
+                    meta = await s3_get_pydantic(cache_meta_key, S3Metadata)
+                    meta.last_hit_at = now
+                    meta.hit_count += 1
+                    meta.last_filename_used = filename
+                else:
+                    logger.debug(
+                        f"BG [{version.value}] | Creating _metadata | Hash: {file_hash}"
+                    )
+                    meta = S3Metadata(
+                        version=version.value,
+                        created_at=now,
+                        last_hit_at=now,
+                        hit_count=1,
+                        last_filename_used=filename,
+                    )
+                await s3_put_pydantic(cache_meta_key, meta)
+
+            except Exception as e:
+                logger.error(
+                    f"BG [{version.value}] | ERROR during {step} | Hash: {file_hash} | File: {filename} | Error: {e}"
+                )
+    except (
+        redis.exceptions.RedisError
+    ) as e:  # lock unavailable: nothing written, no harm
+        logger.warning(
+            f"BG [{version.value}] | SKIPPED - Redis unavailable | Hash: {file_hash} | File: {filename} | Error: {e}"
+        )
 
 
 async def update_s3_processed(
@@ -501,6 +510,9 @@ async def get_images_by_name(
 
 _background_tasks: set[asyncio.Task] = set()
 
+REDIS_DOWN_RETRY_AFTER = "5"
+"""Retry-After (s) of the 503 answered when a processing can't take its lock (Redis down)."""
+
 
 def _spawn(coro) -> None:
     """Fire-and-forget `coro`, keeping a reference until it ends (asyncio only keeps weak ones:
@@ -508,6 +520,22 @@ def _spawn(coro) -> None:
     task = asyncio.create_task(coro)
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
+
+
+async def _read_cached(
+    s3_content_key: str, s3_metadata_key: str
+) -> ProcessedDocument | None:
+    """The cached processing (Markdown + backend metadata, no images), or None on a miss.
+    Raises on an S3 error."""
+    if not await s3_key_exists(s3_content_key):
+        return None
+    page_content = await s3_get_content(s3_content_key)
+    metadata = (
+        await s3_get_pydantic(s3_metadata_key, Metadata)
+        if await s3_key_exists(s3_metadata_key)
+        else None
+    )
+    return ProcessedDocument(page_content=page_content, metadata=metadata, images={})
 
 
 async def _resolve_document(
@@ -524,8 +552,10 @@ async def _resolve_document(
     force_reprocess: bool,
     disconnected: asyncio.Event | None = None,
 ) -> tuple[ProcessedDocument, bool]:
-    """Resolve a document from cache or by calling the upstream backend, within the processing
-    lock (see locking.py), held until the result is written to S3.
+    """Resolve a document from cache or by calling the upstream backend.
+
+    The cache is read first without lock, then again within the processing lock (see
+    locking.py), which is held until the result is written to S3.
 
     Returns (ProcessedDocument, from_cache).
     On cache hit, ProcessedDocument.images is always empty — use gather_images() if images are needed.
@@ -535,31 +565,37 @@ async def _resolve_document(
     processing (see locking.run_unless_abandoned); the S3 write itself is never cancelled.
     """
     disconnected = disconnected or asyncio.Event()
-    async with processing_lock(lock_name, disconnected):
-        s3_ok = s3_is_active()
+    s3_ok = s3_is_active()
 
-        if s3_ok and not force_reprocess:
-            try:
-                if await s3_key_exists(s3_content_key):
-                    s3_start = time.perf_counter()
-                    page_content = await s3_get_content(s3_content_key)
-                    metadata = (
-                        await s3_get_pydantic(s3_metadata_key, Metadata)
-                        if await s3_key_exists(s3_metadata_key)
-                        else None
-                    )
-                    s3_duration = (time.perf_counter() - s3_start) * 1000
-                    logger.info(
-                        f"CACHE [{version.value}] | HIT | S3 read: {s3_duration:.0f} ms | File: {filename}"
-                    )
-                    return ProcessedDocument(
-                        page_content=page_content, metadata=metadata, images={}
-                    ), True
-            except Exception as e:
-                logger.warning(
-                    f"CACHE [{version.value}] | READ ERROR - bypassing cache | File: {filename} | Error: {e}"
-                )
-                s3_ok = False
+    async def look_up(when: str) -> ProcessedDocument | None:
+        """The cached result, or None (miss, or S3 failing: s3_ok is then cleared)."""
+        nonlocal s3_ok
+        if not s3_ok or force_reprocess:
+            return None
+        start = time.perf_counter()
+        try:
+            cached = await _read_cached(s3_content_key, s3_metadata_key)
+        except Exception as e:
+            logger.warning(
+                f"CACHE [{version.value}] | READ ERROR - bypassing cache | File: {filename} | Error: {e}"
+            )
+            s3_ok = False
+            return None
+        if cached is not None:
+            logger.info(
+                f"CACHE [{version.value}] | HIT{when} | S3 read: {(time.perf_counter() - start) * 1000:.0f} ms | File: {filename}"
+            )
+        return cached
+
+    # Lock-free first look: content.md is written last, so its presence means a complete result.
+    # A hit is thus served without Redis (only a processing needs the lock).
+    if cached := await look_up(""):
+        return cached, True
+
+    async with processing_lock(lock_name, disconnected):
+        # Again under the lock: the processing we waited for has just cached it.
+        if cached := await look_up(" (after wait)"):
+            return cached, True
 
         if force_reprocess:
             log_prefix = "FORCED REPROCESS"
@@ -685,7 +721,8 @@ async def resolve_request(
     request), which a client needs to call POST /images.
 
     Returns (processed_document, from_cache, filename, file_hash, image_keys, start_time).
-    Raises HTTPException on an empty file (422, before anything else), lock timeout (504),
+    Raises HTTPException on an empty file (422, before anything else), Redis unreachable for a
+    document not cached (503 + Retry-After), lock timeout (504),
     upstream failure (status from classify_upstream_error, with the backend's Retry-After) or
     client gone (499, see locking.run_unless_abandoned; `disconnected` is set by the caller).
     """
@@ -752,6 +789,20 @@ async def resolve_request(
             f"REQ [{version.value}]{label} | CLIENT DISCONNECTED - abandoned | File: {filename} | Hash: {file_hash} | Duration: {duration:.0f} ms"
         )
         raise HTTPException(status_code=499, detail="Client closed the request")
+    except (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError) as e:
+        # Only a processing needs Redis (its lock): a cached document is served without it.
+        duration = (time.perf_counter() - start_time) * 1000
+        logger.error(
+            f"LOCK [{version.value}]{label} | REDIS DOWN - processing refused | File: {filename} | Hash: {file_hash} | Duration: {duration:.0f} ms | Error: {e}"
+        )
+        detail = f"[{version.value}] Lock service (Redis) unavailable: '{filename}' is not cached and cannot be processed now — retry shortly."
+        if settings.verbose_errors and str(e):
+            detail += f"\nRedis error: {e}"
+        raise HTTPException(
+            status_code=503,
+            detail=detail,
+            headers={"Retry-After": REDIS_DOWN_RETRY_AFTER},
+        )
     except redis.exceptions.LockError as e:
         duration = (time.perf_counter() - start_time) * 1000
         logger.error(

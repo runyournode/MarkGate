@@ -232,8 +232,9 @@ async def health_dependencies():
 
     HTTP status:
     - 200: all configured dependencies healthy (or S3 disabled)
-    - 207: S3 enabled but unreachable (app still functional, cache bypassed)
-    - 503: Redis unreachable (app non-functional)
+    - 207: degraded but still serving — S3 enabled but unreachable (cache bypassed), or Redis
+      unreachable (cached documents served, new processings refused with 503)
+    - 503: Redis unreachable and no S3 cache to serve from (nothing can be answered)
     """
     # --- Redis ---
     redis_status_str, redis_msg = await check_redis_health()
@@ -252,9 +253,9 @@ async def health_dependencies():
 
     result = DependenciesHealth(redis=redis_status, s3=s3_status, backends=backends)
 
-    if redis_status.status == "unhealthy":
+    if redis_status.status == "unhealthy" and s3_status.status != "ok":
         return JSONResponse(status_code=503, content=result.model_dump())
-    if s3_status.status == "degraded":
+    if redis_status.status == "unhealthy" or s3_status.status == "degraded":
         return JSONResponse(status_code=207, content=result.model_dump())
     return result
 
