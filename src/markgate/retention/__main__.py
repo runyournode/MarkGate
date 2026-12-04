@@ -1,12 +1,13 @@
 """Retention CLI, run from the application directory (/app in the image), e.g.:
 
-    docker exec markgate python -m retention run --dry-run
-    docker exec markgate python -m retention run --purge
+    docker exec markgate python -m retention sync
+    docker exec markgate python -m retention stats --since 2026-12-01
+    docker exec markgate python -m retention purge --dry-run
+    docker exec markgate python -m retention purge
     docker exec markgate python -m retention rebuild
-    docker exec markgate python -m retention stats --since 2027-01-01
 
-`run` is the daily job (flush, then purge per --purge / RETENTION_ENABLED). It takes the same
-lock as every instance's daily trigger: it refuses to run while another run is in progress.
+`sync`, `purge` and `rebuild` are runs of the daily job, under the same lock as every
+instance's daily trigger: they refuse to run while another run is in progress.
 `--now` (ISO date) moves the purge cutoffs only, for tests: dates and clock checks keep the
 Redis clock.
 """
@@ -18,7 +19,7 @@ import sys
 from datetime import UTC, datetime
 
 from config.settings import setup_logging
-from retention import job, stats
+from retention import display, job, stats
 from storage import lifespan
 
 
@@ -32,15 +33,17 @@ def _iso(value: str) -> float:
 async def _main(args: argparse.Namespace) -> int:
     async with lifespan(None):  # type: ignore[arg-type]  # the app isn't used
         try:
-            if args.command == "run":
+            if args.command == "sync":
+                result = await job.run_job()
+            elif args.command == "purge":
                 result = await job.run_job(
-                    purge=args.purge,
+                    purge=True,
                     dry_run=args.dry_run,
                     force=args.force,
                     now=_iso(args.now) if args.now else None,
                 )
             elif args.command == "rebuild":
-                result = await job.run_job(purge=False, rebuild_index=True)
+                result = await job.run_job(rebuild_index=True)
             else:
                 index = await job.read_index()
                 if index is None:
@@ -55,7 +58,7 @@ async def _main(args: argparse.Namespace) -> int:
         except job.JobBusy:
             print("A retention run is in progress.", file=sys.stderr)
             return 2
-    print(json.dumps(result, indent=2, default=str))
+    print(json.dumps(display.readable(result), indent=2, default=str))
     return 0
 
 
@@ -64,34 +67,40 @@ def main() -> int:
         prog="python -m retention", description="MarkGate cache retention"
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    run = commands.add_parser(
-        "run", help="flush the access buffer, then purge if enabled"
+    commands.add_parser(
+        "sync",
+        help="merge the access buffer (Redis) into the index (S3); deletes nothing",
     )
-    run.add_argument(
-        "--purge",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="purge (default: RETENTION_ENABLED)",
+    purge = commands.add_parser(
+        "purge",
+        help="sync, then delete what hasn't been requested for the retention periods",
     )
-    run.add_argument(
+    purge.add_argument(
         "--dry-run",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="report only (default: RETENTION_DRY_RUN)",
+        action="store_true",
+        help="report what would be deleted, delete nothing",
     )
-    run.add_argument(
+    purge.add_argument(
         "--force",
         action="store_true",
-        help="lift the max-purge-fraction breaker (not the clock checks)",
+        help="purge even when more than retention_max_purge_fraction of the cache is "
+        "expired (that safety stop is there for a clock gone wrong)",
     )
-    run.add_argument(
+    purge.add_argument(
         "--now", help="ISO date the purge cutoffs are computed from (tests)"
     )
     commands.add_parser(
-        "rebuild", help="rebuild the index from a full listing of the cache"
+        "rebuild",
+        help="rebuild the index from a full listing of the cache, then sync",
     )
-    stat = commands.add_parser("stats", help="cache gain, purge cost and gain")
-    stat.add_argument("--since", help="ISO date (UTC if no offset)")
+    stat = commands.add_parser(
+        "stats", help="cache gain, purge cost and gain, as of the last sync"
+    )
+    stat.add_argument(
+        "--since",
+        help="count from this UTC day on, e.g. 2026-12-01 (an ISO date-time with an offset "
+        "is accepted too)",
+    )
     setup_logging()
     return asyncio.run(_main(parser.parse_args()))
 

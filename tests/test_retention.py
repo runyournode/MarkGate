@@ -10,7 +10,7 @@ import pytest
 from redis.asyncio import Redis
 
 from locking import _redis_now
-from retention import job, scheduler, tracking
+from retention import display, job, scheduler, tracking
 from retention.index import BACKUP_PREFIX, INDEX_KEY, Index
 from retention_redis import needs_redis, run
 
@@ -434,6 +434,24 @@ def test_daily_trigger_runs_once_per_utc_day(s3, monkeypatch):
     run(test)
 
 
+def test_the_settings_drive_the_daily_job_only(s3, monkeypatch):
+    async def test(client: Redis):
+        monkeypatch.setattr(scheduler.settings, "retention_run_hour_utc", 0)
+        monkeypatch.setattr(scheduler.settings, "retention_enabled", True)
+        monkeypatch.setattr(scheduler.settings, "retention_dry_run", True)
+        calls = []
+
+        async def run_job(**kwargs):
+            calls.append(kwargs)
+            return {}
+
+        monkeypatch.setattr(scheduler, "run_job", run_job)
+        assert await scheduler.tick()
+        assert calls == [{"purge": True, "dry_run": True}]
+
+    run(test)
+
+
 def test_a_failed_daily_job_gives_the_day_back(s3, monkeypatch):
     async def test(client: Redis):
         monkeypatch.setattr(scheduler.settings, "retention_run_hour_utc", 0)
@@ -472,22 +490,50 @@ def test_stats_weigh_the_cache_gain_against_the_purge_cost(s3):
 
         result = stats.compute(index_of(s3))
         assert result["cache"]["hits"] == 3
-        assert result["cache"]["saved_upstream_ms"] == 3000
-        assert result["cache"]["saved_latency_ms"] == 3000 - 60
+        assert result["cache"]["saved_upstream_s"] == 3.0
+        assert result["cache"]["saved_latency_s"] == 2.9
         assert result["cache"]["misses"] == 2
         assert result["purge_cost"]["regrets"] == 1
-        assert result["purge_cost"]["upstream_ms"] == 1000
+        assert result["purge_cost"]["upstream_s"] == 1.0
         assert result["purge_cost"]["most_reprocessed"] == [
             {"hash": H1, "key": "foil", "kind": "processing", "regrets": 1}
         ]
         assert result["purge_cost"]["idle_days_percentiles"]["p50"] is not None
         assert result["purge_gain"]["processings"] == 1
-        assert result["purge_gain"]["freed_bytes"] > 0
-        assert result["net_upstream_ms"] == 2000
+        freed = (
+            index_of(s3).conn.execute("SELECT SUM(freed_bytes) FROM daily").fetchone()
+        )
+        assert freed[0] > 0  # bytes in the index; MB rounded for people
+        assert result["purge_gain"]["freed_mb"] == round(freed[0] / 1_000_000, 2)
+        assert result["net_upstream_s"] == 2.0
         assert result["now_cached"]["processings"] == 1
         assert len(result["recent_runs"]) == 3
+        assert result["last_sync_at"].endswith("Z")  # ISO 8601 UTC
 
         tomorrow = await later(1)
         assert stats.compute(index_of(s3), since=tomorrow)["cache"]["hits"] == 0
 
     run(test)
+
+
+def test_reports_are_readable():
+    report = {
+        "started_at": 1796369956.6,
+        "dry_run": False,
+        "purge_report": {
+            "now": 1796369956.6,
+            "failed_requests_purged": 26,
+            "failed_requests_freed_bytes": 5_867_275,
+            "skipped": [{"upstream_ms": 12_345}],
+        },
+    }
+    assert display.readable(report) == {
+        "started_at": "2026-12-04T07:39:16Z",
+        "dry_run": False,
+        "purge_report": {
+            "now": "2026-12-04T07:39:16Z",
+            "failed_requests_purged": 26,
+            "failed_requests_freed_mb": 5.87,
+            "skipped": [{"upstream_s": 12.3}],
+        },
+    }

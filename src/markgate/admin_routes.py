@@ -1,6 +1,7 @@
-"""Admin routes (Bearer CLIENT_API_KEY_ADMIN, always rejected when unset): run the retention job
-now, rebuild its index, follow a run, read the statistics. A run started here is the same job
-as the daily one (retention/job.py), under the same lock: one at a time, on any instance."""
+"""Admin routes (Bearer CLIENT_API_KEY_ADMIN, always rejected when unset): sync the Redis access
+buffer into the retention index, purge, rebuild the index, follow a run, read the statistics.
+Sync, purge and rebuild are runs of the same job as the daily one (retention/job.py), under the
+same lock: one at a time, on any instance; each answers 202 with a run id at once."""
 
 import logging
 from datetime import UTC, datetime
@@ -10,7 +11,7 @@ import redis
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from locking import _redis_now
-from retention import job, stats
+from retention import display, job, stats
 from security import verify_api_key_admin
 from services import _spawn
 from storage import redis_manager, s3_is_active
@@ -50,35 +51,52 @@ async def _start(**kwargs: Any) -> dict:
     return {"run_id": run_id, "status": "started"}
 
 
-@router.post("/run", status_code=202)
-async def run(
+@router.post("/sync", status_code=202)
+async def sync() -> dict:
+    """Merge the access buffer (Redis) into the index (S3): the statistics are then up to date.
+    Deletes nothing. Follow it with GET runs/{run_id}."""
+    return await _start(purge=False)
+
+
+@router.post("/purge", status_code=202)
+async def purge(
     dry_run: Annotated[
-        bool | None, Query(description="Default: RETENTION_DRY_RUN")
-    ] = None,
-    purge: Annotated[
-        bool | None, Query(description="Default: RETENTION_ENABLED")
-    ] = None,
+        bool,
+        Query(
+            description="Report what would be deleted, delete nothing: same report, its "
+            "*_purged / *_freed_mb counting what a real purge would delete."
+        ),
+    ] = False,
     force: Annotated[
         bool,
-        Query(description="Lift the max-purge-fraction breaker (not the clock checks)"),
+        Query(
+            description="Purge even when more than retention_max_purge_fraction (50 % by "
+            "default) of the cache is expired. That safety stop is there for a clock gone "
+            "wrong; force it when most of the cache really expired (e.g. after weeks "
+            "without traffic)."
+        ),
     ] = False,
 ) -> dict:
-    """Run the retention job now (flush, then purge per `purge`). Follow it with GET runs/{id}."""
-    return await _start(purge=purge, dry_run=dry_run, force=force)
+    """Sync first, then delete what hasn't been requested for the retention periods. Runs
+    whatever retention_enabled / retention_dry_run say (they drive the daily job only). Follow
+    it with GET runs/{run_id}: the report lists what was (or would be) deleted."""
+    return await _start(purge=True, dry_run=dry_run, force=force)
 
 
 @router.post("/rebuild", status_code=202)
 async def rebuild() -> dict:
-    """Rebuild the index from a full listing of the cache (history kept), then flush. Nothing is
-    purged, and the next purges count everything as requested now (grace period)."""
+    """Rebuild the index from a full listing of the cache (history kept), then sync. Deletes
+    nothing; the next purges count everything as requested now (grace period). Only needed if
+    the index is wrong: a lost or corrupt index is repaired by itself."""
     return await _start(purge=False, rebuild_index=True)
 
 
 @router.get("/runs/{run_id}")
 async def get_run(run_id: str) -> dict:
-    """A run's report once finished; {"status": "running"} while a run is in progress."""
+    """A run's report once finished ({"status": "running"} while a run is in progress):
+    durations in seconds, sizes in MB (10^6 bytes), dates in UTC."""
     if report := await job.get_run(run_id):
-        return report
+        return display.readable(report)
     if await redis_manager.client.exists(job.JOB_LOCK):
         return {"id": run_id, "status": "running"}
     raise HTTPException(
@@ -89,10 +107,17 @@ async def get_run(run_id: str) -> dict:
 @router.get("/stats")
 async def get_stats(
     since: Annotated[
-        datetime | None, Query(description="ISO date, UTC if no offset")
+        datetime | None,
+        Query(
+            description="Count from this UTC day on, e.g. 2026-12-01 (a full ISO date-time "
+            "such as 2026-12-01T08:00:00+01:00 is accepted too; without an offset it is UTC). "
+            "Empty: everything since the index exists.",
+            examples=["2026-12-01"],
+        ),
     ] = None,
 ) -> dict:
-    """Cache gain, purge cost and gain, as of the last daily flush (see retention/stats.py)."""
+    """Cache gain, purge cost and gain, as of the last sync (daily, or POST sync): see
+    retention/stats.py. Durations in seconds, sizes in MB (10^6 bytes), dates in UTC."""
     index = await job.read_index()
     if index is None:
         raise HTTPException(status_code=404, detail="No retention index yet.")

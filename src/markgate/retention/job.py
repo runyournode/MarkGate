@@ -1,11 +1,12 @@
-"""The daily retention job, run by one instance at a time (lock `lock:retention:run`):
+"""The retention job — daily (scheduler.py), or on demand (admin routes, CLI: sync / purge /
+rebuild) — run by one instance at a time (lock `lock:retention:run`):
 
 1. load the index from S3 — or repair it: newest sound backup, else rebuild from S3;
 2. detect a Redis data loss (`retention:epoch` gone or changed) → grace period;
 3. flush the Redis buffer into the index: its keys are renamed atomically (new accesses go to
    fresh keys), merged, and deleted only once the index is safely written — a flush cut short is
    merged again next time (dates by MAX: exact; hit counters: possibly counted twice);
-4. purge (purge.py) when retention_enabled;
+4. purge (purge.py) when asked: the daily job per retention_enabled / retention_dry_run;
 5. write the index and today's backup (BACKUPS_KEPT kept), unless the lock was lost meanwhile.
 """
 
@@ -19,7 +20,7 @@ from datetime import UTC, datetime
 
 from config.settings import settings
 from locking import _redis_now, try_lock
-from retention import purge as purge_module
+from retention import display, purge as purge_module
 from retention import tracking
 from retention.index import (
     BACKUP_PREFIX,
@@ -213,14 +214,14 @@ async def get_run(run_id: str) -> dict | None:
 
 async def run_job(
     *,
-    purge: bool | None = None,
-    dry_run: bool | None = None,
+    purge: bool = False,
+    dry_run: bool = False,
     rebuild_index: bool = False,
     now: float | None = None,
     force: bool = False,
     run_id: str | None = None,
 ) -> dict:
-    """Run the job now. `purge` / `dry_run` default to the settings; `now` (tests, e2e) shifts
+    """Run the job now: sync (load, flush), then purge if `purge`. `now` (tests, e2e) shifts
     the purge's notion of the current time only — flush dates and clock checks keep the Redis
     clock. `force` lifts the purge's max-fraction breaker (not the clock checks). Returns the run
     report. Raises JobBusy if a run is in progress."""
@@ -229,8 +230,6 @@ async def run_job(
             raise JobBusy
         redis_now = await _redis_now()
         run_id = run_id or new_run_id(redis_now)
-        purge = settings.retention_enabled if purge is None else purge
-        dry_run = settings.retention_dry_run if dry_run is None else dry_run
         report: dict = {
             "id": run_id,
             "started_at": redis_now,
@@ -271,5 +270,5 @@ async def run_job(
                 await redis_manager.client.delete(*flush_keys)
         finally:
             index.close()
-    logger.info(f"RETENTION | run {run_id} done | {report}")
+    logger.info(f"RETENTION | run {run_id} done | {display.readable(report)}")
     return report

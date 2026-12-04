@@ -76,9 +76,10 @@ class Settings(BaseSettings):
     processing always goes to the end."""
 
     # Cache retention (see retention/). Accesses are always tracked and flushed daily into the
-    # index (_retention/index.sqlite); the purge only runs when retention_enabled.
+    # index (_retention/index.sqlite). These two drive the daily job only: an admin / CLI purge
+    # says itself whether it is a dry run.
     retention_enabled: bool = False
-    """Purge what hasn't been requested for the periods below, once a day."""
+    """The daily job also purges what hasn't been requested for the periods below."""
     retention_dry_run: bool = False
     """The daily purge only reports what it would delete."""
     retention_doc_days: int = 30

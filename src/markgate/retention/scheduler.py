@@ -1,7 +1,8 @@
 """Daily trigger of the retention job, on every instance: each one checks every
 retention_check_interval_s whether today's job (UTC, Redis clock) is due — from
 retention_run_hour_utc on — and the first to claim the day with `SET retention:done:<day> NX`
-runs it. A failed job gives the day back, so another check (any instance) retries it."""
+runs it: a sync, then a purge if retention_enabled (a report only if retention_dry_run). A
+failed job gives the day back, so another check (any instance) retries it."""
 
 import asyncio
 import logging
@@ -35,7 +36,9 @@ async def tick() -> bool:
     if not await redis_manager.client.set(key, "1", nx=True, ex=DONE_TTL_S):
         return False
     try:
-        await run_job()
+        await run_job(
+            purge=settings.retention_enabled, dry_run=settings.retention_dry_run
+        )
     except JobBusy:
         logger.info("RETENTION | daily job skipped: a run is already in progress")
     except Exception:

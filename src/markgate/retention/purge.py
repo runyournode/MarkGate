@@ -30,7 +30,7 @@ from collections import Counter
 
 from config.settings import settings
 from locking import try_lock
-from retention import layout, tracking
+from retention import display, layout, tracking
 from retention.index import Index
 from services import get_lock_name, images_lock_name, source_lock_name
 from storage import (
@@ -286,12 +286,13 @@ async def _clock_guard(
     s3_now = (await s3_server_time()).timestamp()
     if abs(real_now - s3_now) > settings.retention_max_clock_skew_s:
         return (
-            f"clocks disagree: Redis {real_now:.0f} vs S3 {s3_now:.0f} "
+            f"clocks disagree: Redis {display.date(real_now)} vs S3 {display.date(s3_now)} "
             f"(> {settings.retention_max_clock_skew_s}s)"
         )
     if previous_flush is not None and real_now < previous_flush:
         return (
-            f"clock went back: now {real_now:.0f} < previous flush {previous_flush:.0f}"
+            f"clock went back: now {display.date(real_now)} < previous sync "
+            f"{display.date(previous_flush)}"
         )
     return None
 

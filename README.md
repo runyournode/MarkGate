@@ -236,7 +236,7 @@ static alias — auto-selection never causes duplicate upstream processing.
 |---|---|
 | `GET /health` | Liveness — always 200 if the app is up |
 | `GET /health/dependencies` | Redis, S3, and upstream backend status: 200 all healthy; 207 degraded but serving (S3 unreachable: cache bypassed; or Redis unreachable: cached documents served, new processings refused); 503 Redis unreachable with no S3 cache |
-| `/admin/retention/*` | Retention run / rebuild / stats — see [Cache retention](#cache-retention) |
+| `/admin/retention/*` | Retention sync / purge / rebuild / stats — see [Cache retention](#cache-retention) |
 
 ### WebUI
 
@@ -406,7 +406,7 @@ statistics are there before you decide.
 
 | Key | Default | Description |
 |---|---|---|
-| `retention_enabled` | `false` | Purge once a day |
+| `retention_enabled` | `false` | The daily job also purges (admin / CLI purges are on demand) |
 | `retention_dry_run` | `false` | The daily purge only reports |
 | `retention_doc_days` | `30` | Processing not requested for this long → purged |
 | `retention_image_days` | `60` | Shared images not requested for this long → purged (unless referenced) |
@@ -419,8 +419,9 @@ statistics are there before you decide.
 | `retention_max_clock_skew_s` | `300` | Redis / S3 clock agreement required to purge |
 | `retention_concurrency` | `8` | Items purged in parallel |
 
-**Statistics**: `GET /admin/retention/stats[?since=2027-01-01]` (or the CLI below), as of the last
-daily flush:
+**Statistics**: `GET /admin/retention/stats[?since=2026-12-01]` (from that UTC day on), or the CLI
+below, as of the last sync (daily, or `POST /admin/retention/sync`); durations in seconds, sizes in
+MB, dates in UTC:
 
 - **cache gain**: hits, the backend time they saved (each hit saves the upstream time of its
   processing) and the client latency (the same, minus the hit's own duration);
@@ -434,12 +435,14 @@ daily flush:
 
 | Route | Description |
 |---|---|
-| `POST /admin/retention/run?dry_run=&purge=&force=` | Run the job now (defaults from the settings) → 202 `run_id`, 409 if a run is in progress |
-| `POST /admin/retention/rebuild` | Rebuild the index from a full listing of the cache (history kept), then flush — nothing purged |
+| `POST /admin/retention/sync` | Merge the access buffer (Redis) into the index: statistics up to date; deletes nothing |
+| `POST /admin/retention/purge[?dry_run=true][&force=true]` | Sync, then purge (whatever `retention_enabled` says); `dry_run`: report only (same report: its counts are what would be deleted); `force`: lift the circuit breaker |
+| `POST /admin/retention/rebuild` | Rebuild the index from a full listing of the cache (history kept), then sync — deletes nothing |
 | `GET /admin/retention/runs/{run_id}` | A run's report (`{"status": "running"}` meanwhile) |
 | `GET /admin/retention/stats?since=` | Statistics (dates without offset are UTC) |
 
-Or from the container: `python -m retention run [--purge] [--dry-run] [--force]`,
+The three `POST` answer 202 with a `run_id` at once (409 if a run is in progress). Or from the
+container: `python -m retention sync`, `python -m retention purge [--dry-run] [--force]`,
 `python -m retention rebuild`, `python -m retention stats [--since DATE]`.
 
 The first run (no index yet) builds the index from the existing cache — deploying the retention

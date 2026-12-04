@@ -40,7 +40,7 @@ def test_without_the_admin_key_everything_is_refused(s3, monkeypatch):
         "",
     )
     refused = TestClient(app, headers={"Authorization": "Bearer anything"})
-    assert refused.post("/admin/retention/run").status_code == 403
+    assert refused.post("/admin/retention/purge").status_code == 403
 
 
 def test_run_starts_the_job_in_the_background(client, monkeypatch):
@@ -51,13 +51,22 @@ def test_run_starts_the_job_in_the_background(client, monkeypatch):
         return {}
 
     monkeypatch.setattr(job, "run_job", run_job)
-    response = client.post("/admin/retention/run?dry_run=true&purge=true&force=true")
+    response = client.post("/admin/retention/purge?dry_run=true&force=true")
     assert response.status_code == 202
     run_id = response.json()["run_id"]
     assert run_id.startswith("20270115T")
     assert started == [
         {"run_id": run_id, "purge": True, "dry_run": True, "force": True}
     ]
+    assert client.post("/admin/retention/purge").status_code == 202
+    assert started[-1] | {"run_id": None} == {
+        "run_id": None,
+        "purge": True,
+        "dry_run": False,
+        "force": False,
+    }
+    assert client.post("/admin/retention/sync").status_code == 202
+    assert started[-1]["purge"] is False
     response = client.post("/admin/retention/rebuild")
     assert response.status_code == 202
     assert started[-1]["rebuild_index"] is True and started[-1]["purge"] is False
@@ -68,7 +77,7 @@ def test_one_run_at_a_time(client, monkeypatch):
         return 1
 
     monkeypatch.setattr(admin_routes.redis_manager.client, "exists", exists)
-    assert client.post("/admin/retention/run").status_code == 409
+    assert client.post("/admin/retention/sync").status_code == 409
 
 
 def test_runs_and_stats_read_the_index(client, s3):

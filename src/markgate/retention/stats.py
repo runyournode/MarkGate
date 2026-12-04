@@ -6,8 +6,13 @@
 - purge gain: processings and image folders purged, bytes freed;
 - idle percentiles of the regrets: how long a purged processing had been idle when asked
   again, i.e. which retention would have avoided that share of the re-processings.
+
+For people to read: durations in seconds, sizes in MB (10^6 bytes), dates in ISO 8601 UTC.
 """
 
+from retention.display import date as _date
+from retention.display import mb as _mb
+from retention.display import seconds as _s
 from retention.index import DAILY_COUNTERS, Index, utc_day
 
 DAY_S = 86_400
@@ -49,8 +54,8 @@ def compute(index: Index, since: float | None = None, top: int = 10) -> dict:
     runs = [
         {
             "id": row[0],
-            "started_at": row[1],
-            "finished_at": row[2],
+            "started_at": _date(row[1]),
+            "finished_at": _date(row[2]),
             "dry_run": bool(row[3]),
         }
         for row in conn.execute(
@@ -60,20 +65,20 @@ def compute(index: Index, since: float | None = None, top: int = 10) -> dict:
     ]
     return {
         "since_day": None if since is None else day,
-        "last_flush_at": index.last_flush_at,
-        "grace_from": index.grace_from or None,
+        "last_sync_at": _date(index.last_flush_at),
+        "grace_from": _date(index.grace_from),
         "cache": {
             "hits": totals["hits"],
-            "saved_upstream_ms": totals["saved_upstream_ms"],
-            "saved_latency_ms": totals["saved_latency_ms"],
+            "saved_upstream_s": _s(totals["saved_upstream_ms"]),
+            "saved_latency_s": _s(totals["saved_latency_ms"]),
             "hits_with_unknown_cost": totals["unknown_cost_hits"],
             "misses": totals["misses"],
-            "miss_upstream_ms": totals["miss_upstream_ms"],
+            "miss_upstream_s": _s(totals["miss_upstream_ms"]),
         },
         "purge_cost": {
             "regrets": totals["regrets"],
-            "upstream_ms": totals["regret_upstream_ms"],
-            "wall_ms": totals["regret_wall_ms"],
+            "upstream_s": _s(totals["regret_upstream_ms"]),
+            "latency_s": _s(totals["regret_wall_ms"]),
             "most_reprocessed": [
                 {"hash": row[0], "key": row[1], "kind": row[2], "regrets": row[3]}
                 for row in conn.execute(
@@ -85,19 +90,21 @@ def compute(index: Index, since: float | None = None, top: int = 10) -> dict:
             "idle_days_percentiles": {
                 f"p{int(share * 100)}": None
                 if (v := _percentile(idle, share)) is None
-                else v / DAY_S
+                else round(v / DAY_S, 1)
                 for share in (0.5, 0.9, 0.99)
             },
         },
         "purge_gain": {
             "processings": totals["purged_processings"],
             "image_folders": totals["purged_image_folders"],
-            "freed_bytes": totals["freed_bytes"],
+            "freed_mb": _mb(totals["freed_bytes"]),
         },
-        "net_upstream_ms": totals["saved_upstream_ms"] - totals["regret_upstream_ms"],
+        "net_upstream_s": _s(
+            totals["saved_upstream_ms"] - totals["regret_upstream_ms"]
+        ),
         "now_cached": {
             "processings": cached[0],
-            "stored_bytes_known": cached[1],
+            "stored_mb_known": _mb(cached[1]),
             "processings_size_unknown": cached[2] or 0,
             "image_folders": conn.execute(
                 "SELECT COUNT(*) FROM image_folders"
