@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 import admin_routes
 from retention import job
 from retention.index import INDEX_KEY, Index
+from retention.purge import Periods
 
 KEY = "admin-key-1234"
 
@@ -56,7 +57,13 @@ def test_run_starts_the_job_in_the_background(client, monkeypatch):
     run_id = response.json()["run_id"]
     assert run_id.startswith("20270115T")
     assert started == [
-        {"run_id": run_id, "purge": True, "dry_run": True, "force": True}
+        {
+            "run_id": run_id,
+            "purge": True,
+            "dry_run": True,
+            "force": True,
+            "periods": Periods(30, 60, 30),
+        }
     ]
     assert client.post("/admin/retention/purge").status_code == 202
     assert started[-1] | {"run_id": None} == {
@@ -64,7 +71,11 @@ def test_run_starts_the_job_in_the_background(client, monkeypatch):
         "purge": True,
         "dry_run": False,
         "force": False,
+        "periods": Periods(30, 60, 30),
     }
+    client.post("/admin/retention/purge?doc_days=7&failed_days=3")
+    assert started[-1]["periods"] == Periods(7, 60, 3)
+    assert client.post("/admin/retention/purge?doc_days=0").status_code == 422
     assert client.post("/admin/retention/sync").status_code == 202
     assert started[-1]["purge"] is False
     response = client.post("/admin/retention/rebuild")

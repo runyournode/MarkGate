@@ -3,6 +3,7 @@
     docker exec markgate python -m retention sync
     docker exec markgate python -m retention stats --since 2026-12-01
     docker exec markgate python -m retention purge --dry-run
+    docker exec markgate python -m retention purge --dry-run --doc-days 7 --image-days 14
     docker exec markgate python -m retention purge
     docker exec markgate python -m retention rebuild
 
@@ -20,7 +21,15 @@ from datetime import UTC, datetime
 
 from config.settings import setup_logging
 from retention import display, job, stats
+from retention.purge import Periods
 from storage import lifespan
+
+
+def _days(value: str) -> int:
+    days = int(value)
+    if days < 1:
+        raise argparse.ArgumentTypeError("at least 1 day")
+    return days
 
 
 def _iso(value: str) -> float:
@@ -40,6 +49,9 @@ async def _main(args: argparse.Namespace) -> int:
                     purge=True,
                     dry_run=args.dry_run,
                     force=args.force,
+                    periods=Periods.of(
+                        args.doc_days, args.image_days, args.failed_days
+                    ),
                     now=_iso(args.now) if args.now else None,
                 )
             elif args.command == "rebuild":
@@ -86,6 +98,17 @@ def main() -> int:
         help="purge even when more than retention_max_purge_fraction of the cache is "
         "expired (that safety stop is there for a clock gone wrong)",
     )
+    for name, setting in (
+        ("doc", "retention_doc_days"),
+        ("image", "retention_image_days"),
+        ("failed", "retention_failed_days"),
+    ):
+        purge.add_argument(
+            f"--{name}-days",
+            type=_days,
+            metavar="N",
+            help=f"retention period for this purge (default: the setting {setting})",
+        )
     purge.add_argument(
         "--now", help="ISO date the purge cutoffs are computed from (tests)"
     )

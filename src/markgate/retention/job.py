@@ -219,6 +219,7 @@ async def run_job(
     rebuild_index: bool = False,
     now: float | None = None,
     force: bool = False,
+    periods: purge_module.Periods | None = None,
     run_id: str | None = None,
 ) -> dict:
     """Run the job now: sync (load, flush), then purge if `purge`. `now` (tests, e2e) shifts
@@ -257,6 +258,7 @@ async def run_job(
                     dry_run=dry_run,
                     previous_flush=previous_flush,
                     force=force,
+                    periods=periods,
                 )
 
             report["finished_at"] = await _redis_now()

@@ -11,7 +11,9 @@ import redis
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from locking import _redis_now
+from config.settings import settings
 from retention import display, job, stats
+from retention.purge import Periods
 from security import verify_api_key_admin
 from services import _spawn
 from storage import redis_manager, s3_is_active
@@ -76,11 +78,39 @@ async def purge(
             "without traffic)."
         ),
     ] = False,
+    doc_days: Annotated[
+        int | None,
+        Query(
+            ge=1,
+            description="Purge processings not requested for this many days. Empty: the "
+            f"setting retention_doc_days (here {settings.retention_doc_days}).",
+        ),
+    ] = None,
+    image_days: Annotated[
+        int | None,
+        Query(
+            ge=1,
+            description="Purge shared image folders not requested for this many days (images "
+            "a cached Markdown still references are kept). Empty: the setting "
+            f"retention_image_days (here {settings.retention_image_days}).",
+        ),
+    ] = None,
+    failed_days: Annotated[
+        int | None,
+        Query(
+            ge=1,
+            description="Purge failed_requests/ archives older than this many days. Empty: "
+            f"the setting retention_failed_days (here {settings.retention_failed_days}).",
+        ),
+    ] = None,
 ) -> dict:
-    """Sync first, then delete what hasn't been requested for the retention periods. Runs
-    whatever retention_enabled / retention_dry_run say (they drive the daily job only). Follow
-    it with GET runs/{run_id}: the report lists what was (or would be) deleted."""
-    return await _start(purge=True, dry_run=dry_run, force=force)
+    """Sync first, then delete what hasn't been requested for the retention periods: the
+    settings', or those given here (try them with dry_run first). Runs whatever
+    retention_enabled / retention_dry_run say (they drive the daily job only). The grace period
+    and the clock checks apply as always; the 50 % breaker too, unless force. Follow it with
+    GET runs/{run_id}: the report gives the periods used and what was (or would be) deleted."""
+    periods = Periods.of(doc_days, image_days, failed_days)
+    return await _start(purge=True, dry_run=dry_run, force=force, periods=periods)
 
 
 @router.post("/rebuild", status_code=202)

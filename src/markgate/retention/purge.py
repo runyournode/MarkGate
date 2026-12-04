@@ -8,7 +8,8 @@ Order and guards — an index entry is only a candidate, S3 and Redis are checke
    - at most retention_max_purge_fraction of the indexed processings (and of the image folders)
      are candidates — what a clock jump or a wrong setting would look like otherwise (from
      FRACTION_MIN_TOTAL items; lifted by `force`, e.g. after a long idle period).
-1. Processings whose `MAX(last_access, grace_from)` is older than retention_doc_days: under their
+1. Processings whose `MAX(last_access, grace_from)` is older than retention_doc_days (or a
+   manual purge's doc_days): under their
    processing lock taken without waiting (busy → skipped), not requested since the flush (live
    Redis access → skipped); content.md deleted first (the hits stop at once), then the other own
    files and its own images; a tombstone is kept to count a later re-processing as a regret.
@@ -27,6 +28,7 @@ logged and reported, the run goes on (a run is idempotent: the next one resumes)
 import asyncio
 import logging
 from collections import Counter
+from dataclasses import asdict, dataclass
 
 from config.settings import settings
 from locking import try_lock
@@ -52,14 +54,45 @@ FRACTION_MIN_TOTAL = 10
 expire whole)."""
 
 
+@dataclass(frozen=True)
+class Periods:
+    """Retention periods of one purge, in days: the settings, or a manual purge's own."""
+
+    doc_days: int
+    image_days: int
+    failed_days: int
+
+    @classmethod
+    def of(
+        cls,
+        doc_days: int | None = None,
+        image_days: int | None = None,
+        failed_days: int | None = None,
+    ) -> "Periods":
+        """The given periods, the settings' for those not given."""
+        return cls(
+            settings.retention_doc_days if doc_days is None else doc_days,
+            settings.retention_image_days if image_days is None else image_days,
+            settings.retention_failed_days if failed_days is None else failed_days,
+        )
+
+
 class _Run:
-    def __init__(self, index: Index, now: float, real_now: float, dry_run: bool):
+    def __init__(
+        self,
+        index: Index,
+        now: float,
+        real_now: float,
+        dry_run: bool,
+        periods: Periods,
+    ):
         self.index, self.now, self.real_now, self.dry_run = (
             index,
             now,
             real_now,
             dry_run,
         )
+        self.periods = periods
         self.counts: Counter[str] = Counter()
         self.errors: list[str] = []
         self.budget = settings.retention_max_deletions_per_run
@@ -254,7 +287,7 @@ class _Run:
     # --- 4. failed requests, tombstones -----------------------------------------------------
 
     async def failed_requests(self) -> None:
-        cutoff = self.now - settings.retention_failed_days * DAY_S
+        cutoff = self.now - self.periods.failed_days * DAY_S
         try:
             old = [
                 obj
@@ -314,20 +347,22 @@ async def run(
     dry_run: bool,
     previous_flush: float | None,
     force: bool = False,
+    periods: Periods | None = None,
 ) -> dict:
-    """Purge per the settings. `now` sets the cutoffs (= `real_now`, the Redis clock, except in
+    """Purge per `periods` (default: the settings'). The tombstones keep the settings' period. `now` sets the cutoffs (= `real_now`, the Redis clock, except in
     tests / e2e); `real_now` dates the tombstones and is the one checked against S3. `force` lifts
     the max-fraction breaker, e.g. after a long idle period (the clock checks still apply)."""
-    report: dict = {"dry_run": dry_run, "now": now}
+    periods = periods or Periods.of()
+    report: dict = {"dry_run": dry_run, "now": now, "periods": asdict(periods)}
     if reason := await _clock_guard(index, real_now, previous_flush):
         logger.error(f"RETENTION | purge refused: {reason}")
         return report | {"refused": reason}
 
     processings, total_p = _candidates(
-        index, "processings", now - settings.retention_doc_days * DAY_S
+        index, "processings", now - periods.doc_days * DAY_S
     )
     folders, total_f = _candidates(
-        index, "image_folders", now - settings.retention_image_days * DAY_S
+        index, "image_folders", now - periods.image_days * DAY_S
     )
     fraction = settings.retention_max_purge_fraction
     for name, rows, total in (
@@ -342,7 +377,7 @@ async def run(
             logger.error(f"RETENTION | purge refused: {reason}")
             return report | {"refused": reason}
 
-    purge = _Run(index, now, real_now, dry_run)
+    purge = _Run(index, now, real_now, dry_run, periods)
     purge.counts["processing_candidates"] = len(processings)
     purge.counts["image_folder_candidates"] = len(folders)
     concurrency = settings.retention_concurrency

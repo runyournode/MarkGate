@@ -436,13 +436,13 @@ MB, dates in UTC:
 | Route | Description |
 |---|---|
 | `POST /admin/retention/sync` | Merge the access buffer (Redis) into the index: statistics up to date; deletes nothing |
-| `POST /admin/retention/purge[?dry_run=true][&force=true]` | Sync, then purge (whatever `retention_enabled` says); `dry_run`: report only (same report: its counts are what would be deleted); `force`: lift the circuit breaker |
+| `POST /admin/retention/purge[?dry_run=true][&force=true][&doc_days=&image_days=&failed_days=]` | Sync, then purge (whatever `retention_enabled` says); `dry_run`: report only (same report: its counts are what would be deleted); `force`: lift the circuit breaker; `*_days`: this purge's retention periods (default: the settings) |
 | `POST /admin/retention/rebuild` | Rebuild the index from a full listing of the cache (history kept), then sync — deletes nothing |
 | `GET /admin/retention/runs/{run_id}` | A run's report (`{"status": "running"}` meanwhile) |
 | `GET /admin/retention/stats?since=` | Statistics (dates without offset are UTC) |
 
 The three `POST` answer 202 with a `run_id` at once (409 if a run is in progress). Or from the
-container: `python -m retention sync`, `python -m retention purge [--dry-run] [--force]`,
+container: `python -m retention sync`, `python -m retention purge [--dry-run] [--force] [--doc-days N] [--image-days N] [--failed-days N]`,
 `python -m retention rebuild`, `python -m retention stats [--since DATE]`.
 
 The first run (no index yet) builds the index from the existing cache — deploying the retention

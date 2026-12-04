@@ -10,7 +10,7 @@ import pytest
 from redis.asyncio import Redis
 
 from locking import _redis_now
-from retention import display, job, scheduler, tracking
+from retention import display, job, purge, scheduler, tracking
 from retention.index import BACKUP_PREFIX, INDEX_KEY, Index
 from retention_redis import needs_redis, run
 
@@ -148,6 +148,38 @@ def test_documents_after_30_days_images_after_60_unless_referenced(s3):
         assert all(f"documents/{H1}/foil/{name}" in s3.objects for name in IMG[1:])
         assert f"documents/{H1}/source.pdf" in s3.objects  # k=v still there
         await busy.release()
+
+    run(test)
+
+
+def test_a_manual_purge_with_its_own_periods(s3):
+    """A purge given doc_days=7 / image_days=14 purges at 10 / 20 days what the settings
+    (30 / 60) keep; the report says which periods applied."""
+
+    async def test(client: Redis):
+        await cache(s3, H1, "foil", IMG[:1])
+        await job.run_job(purge=False)
+        edit_index(s3, aged(10))
+        report = (await job.run_job(purge=True, dry_run=True))["purge_report"]
+        assert report["periods"] == {
+            "doc_days": 30,
+            "image_days": 60,
+            "failed_days": 30,
+        }
+        assert report["processing_candidates"] == 0
+
+        short = purge.Periods.of(doc_days=7, image_days=14)
+        report = (await job.run_job(purge=True, periods=short))["purge_report"]
+        assert report["periods"] == {"doc_days": 7, "image_days": 14, "failed_days": 30}
+        assert (
+            report["processings_purged"] == 1 and report["image_folder_candidates"] == 0
+        )
+        assert f"documents/{H1}/foil/content.md" not in s3.objects
+
+        edit_index(s3, aged(10))  # the images folder: 20 days
+        report = (await job.run_job(purge=True, periods=short))["purge_report"]
+        assert report["image_folders_purged"] == 1
+        assert f"documents/{H1}/foil/{IMG[0]}" not in s3.objects
 
     run(test)
 
