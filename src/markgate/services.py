@@ -328,6 +328,8 @@ def classify_upstream_error(error: Exception) -> tuple[int, str]:
         code = error.response.status_code
         status = code if code in _RELAYED_UPSTREAM_STATUSES else 502
         return status, _redact(_http_error_reason(error.response))
+    if isinstance(error, httpx.ConnectTimeout):
+        return 504, "the backend is unreachable (connection timed out)"
     if isinstance(error, (httpx.TimeoutException, TimeoutError)):
         return 504, "the backend timed out"
     if isinstance(error, httpx.TransportError):
@@ -365,6 +367,11 @@ def document_not_involved(error: Exception) -> str | None:
     return None
 
 
+def error_text(error: BaseException) -> str:
+    """An error's message, or its type when it has none (httpx's ConnectTimeout, ReadTimeout…)."""
+    return str(error) or type(error).__name__
+
+
 def upstream_failure_detail(
     error: Exception, version: Enum, filename: str, file_hash: str
 ) -> tuple[int, str]:
@@ -374,7 +381,7 @@ def upstream_failure_detail(
     status, reason = classify_upstream_error(error)
     detail = f"[{version.value}] Processing failed for '{filename}': {reason} (sha256: {file_hash[:12]})"
     if settings.verbose_errors:
-        detail += f"\nUpstream error: {error}"
+        detail += f"\nUpstream error: {error_text(error)}"
         if isinstance(error, httpx.HTTPStatusError):
             detail += f"\nUpstream response body: {error.response.text}"
     return status, detail
@@ -683,6 +690,14 @@ async def _resolve_document(
         return processed_document, False
 
 
+def upstream_timeouts() -> httpx.Timeout:
+    """The backend call's timeouts: upstream_timeout for the processing, but a short
+    upstream_connect_timeout to open the connection."""
+    return httpx.Timeout(
+        settings.upstream_timeout, connect=settings.upstream_connect_timeout
+    )
+
+
 async def call_upstream_backend(
     config: ProcessingConfig,
     file_content: bytes,
@@ -702,7 +717,7 @@ async def call_upstream_backend(
             f"No backend handler registered for backend_type='{config.backend_type}'. "
             f"Available: {list(BACKEND_HANDLERS)}"
         )
-    async with httpx.AsyncClient(timeout=settings.upstream_timeout) as async_client:
+    async with httpx.AsyncClient(timeout=upstream_timeouts()) as async_client:
         result = await handler(config, file_content, headers, filename, async_client)
     existing = result.metadata.root if result.metadata else {}
     result.metadata = Metadata({**existing, "extraction_engine": config.backend_type})
@@ -809,7 +824,7 @@ async def resolve_request(
         # Only a processing needs Redis (its lock): a cached document is served without it.
         duration = (time.perf_counter() - start_time) * 1000
         logger.error(
-            f"LOCK [{version.value}]{label} | REDIS DOWN - processing refused | File: {filename} | Hash: {file_hash} | Duration: {duration:.0f} ms | Error: {e}"
+            f"LOCK [{version.value}]{label} | REDIS DOWN - processing refused | File: {filename} | Hash: {file_hash} | Duration: {duration:.0f} ms | Error: {error_text(e)}"
         )
         detail = f"[{version.value}] Lock service (Redis) unavailable: '{filename}' is not cached and cannot be processed now — retry shortly."
         if settings.verbose_errors and str(e):
@@ -832,7 +847,7 @@ async def resolve_request(
         duration = (time.perf_counter() - start_time) * 1000
         status, detail = upstream_failure_detail(e, version, filename, file_hash)
         logger.error(
-            f"PROC [{version.value}]{label} | UPSTREAM FAIL | HTTP {status} | File: {filename} | Hash: {file_hash} | Duration: {duration:.0f} ms | Error: {e}"
+            f"PROC [{version.value}]{label} | UPSTREAM FAIL | HTTP {status} | File: {filename} | Hash: {file_hash} | Duration: {duration:.0f} ms | Error: {error_text(e)}"
             + (
                 f" | Upstream body: {e.response.text[:500]}"
                 if isinstance(e, httpx.HTTPStatusError)

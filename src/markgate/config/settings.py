@@ -57,6 +57,9 @@ class Settings(BaseSettings):
     upstream_timeout: float = (
         9999999  # Max wait for upstream backend (should ≈ REDIS_BLOCKING_TIMEOUT)
     )
+    upstream_connect_timeout: float = 10
+    """Max wait to open the connection to the backend (s): a host that drops the connection
+    attempts instead of refusing them fails fast (504, not archived) rather than hanging."""
 
     # Failed request archiving
     failed_requests_s3_prefix: str = "failed_requests"

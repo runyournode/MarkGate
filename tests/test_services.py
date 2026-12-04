@@ -187,6 +187,24 @@ class TestClassifyUpstreamError:
             "the backend is unreachable",
         )
         assert classify(TypeError("boom")) == (502, "internal error")
+        assert classify(httpx.ConnectTimeout("t", request=request)) == (
+            504,
+            "the backend is unreachable (connection timed out)",
+        )
+
+    def test_an_error_without_message_shows_its_type(self):
+        request = httpx.Request("POST", "http://foil-serve:8081/v1/process")
+        assert services.error_text(httpx.ConnectTimeout("", request=request)) == (
+            "ConnectTimeout"
+        )
+        assert services.error_text(ValueError("bad")) == "bad"
+
+    def test_connecting_has_its_own_short_timeout(self, monkeypatch):
+        monkeypatch.setattr(services.settings, "upstream_timeout", 9999999)
+        monkeypatch.setattr(services.settings, "upstream_connect_timeout", 10)
+        timeouts = services.upstream_timeouts()
+        assert timeouts.connect == 10
+        assert timeouts.read == timeouts.write == timeouts.pool == 9999999
 
 
 class TestUpstreamFailureDetail:

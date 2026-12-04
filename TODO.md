@@ -16,18 +16,11 @@ Implemented (see README's "Cache retention", `src/markgate/retention/`). Left fo
 A foil-serve 503 + `Retry-After` (upload budget full) is now relayed with its `Retry-After`
 (`services.upstream_retry_after()`), and not archived. That helps clients that retry, but
 open-webui's `ExternalDocumentLoader` doesn't: `requests.put()` with no timeout and no retry,
-any non-200 is an error for the user.
+any non-200 is an error for the user. Checked on the real stack (2026-12-03, foil with a 3 MB upload
+budget): MarkGate relays foil's 503 with `Retry-After: 30`, doesn't archive it, and the same
+document goes through once the budget is free.
 Direction: retry upstream inside the lock, honouring `Retry-After`, bounded by a total wait
 setting (e.g. `upstream_busy_max_wait_s`); relay the 503 only once that budget is spent.
-
-## Connect timeout = `upstream_timeout`
-
-`call_upstream_backend()` builds `httpx.AsyncClient(timeout=settings.upstream_timeout)`: the
-connect phase gets the same (huge, 9999999 s) timeout as the processing. A backend host that drops
-SYNs instead of refusing (firewall, some WSL / Docker network setups — seen in the e2e tests)
-leaves the request hanging until the client leaves. Direction:
-`httpx.Timeout(settings.upstream_timeout, connect=<a few seconds>)`, a `ConnectTimeout` being
-already classified as "backend unreachable" (504, not archived).
 
 ## Decided: the S3 result write stays on the response path
 
@@ -35,6 +28,6 @@ Measured on the dev/prod logs (local Garage): writing the images takes 0.07–0.
 calls of 12–116 s (< 1–3 % of the latency), and the writes are now parallel
 (`s3_image_concurrency`: 124 images ≈ 780 → 270 ms on MinIO). Answering before the write while
 keeping the lock (needed: no partial images, no concurrent force_reprocess) would mean handing the
-lock over to another task, and `BackgroundTasks` would deadlock on it: `background_update_s3`
-is queued first and waits for the same versioned lock until its TTL. Not worth it unless S3
-becomes remote / slow.
+lock over to another task. Not worth it unless S3 becomes remote / slow. (`background_update_s3`
+only takes the source lock since the retention work, so it no longer contends with the
+processing lock.)

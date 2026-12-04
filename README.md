@@ -293,6 +293,8 @@ All keys are case-insensitive. Environment variables take precedence over the TO
 | `redis_host` / `redis_port` | `localhost` / `6379` | Connection                                            |
 | `redis_lock_timeout`        | `300`                | Lock TTL in seconds, renewed every third of it while held (the lock of a dead instance expires on its own) |
 | `redis_blocking_timeout`    | `9999999`            | Max wait for a lock before returning 504              |
+| `upstream_timeout`          | `9999999`            | Max wait for the backend's answer (s)                 |
+| `upstream_connect_timeout`  | `10`                 | Max wait to connect to the backend (s): an unreachable host fails fast (504, not archived) instead of hanging |
 | `cancel_upstream_on_client_disconnect` | `true`           | Client gone and no other request waiting for the same document: cancel the backend call (see below) |
 
 **Redis unavailable**: a document already cached is still served (the cache is read before any
