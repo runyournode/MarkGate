@@ -1,5 +1,5 @@
 """Tests for the optional auto backend selection feature: routing.py (contract + loader),
-auto_selector_demo.py (the shipped example), and auto_routes.py (the /auto/* routes themselves).
+config/auto_selector_demo.py (the shipped example), and auto_routes.py (the /auto/* routes themselves).
 """
 
 import asyncio
@@ -90,7 +90,7 @@ class TestAutoSelectorDemo:
     tests/fixtures/backend_config.toml, which declares the three names it references)."""
 
     def test_small_file_routes_to_ministral(self):
-        import auto_selector_demo
+        from config import auto_selector_demo
         from config.loader import VERSION_CONFIGS, Version
 
         ctx = make_ctx(size_bytes=1024, available_versions=VERSION_CONFIGS)
@@ -99,7 +99,7 @@ class TestAutoSelectorDemo:
         assert selection.overrides is None
 
     def test_medium_file_routes_to_foil_with_spreadsheet_overrides(self):
-        import auto_selector_demo
+        from config import auto_selector_demo
         from config.loader import VERSION_CONFIGS, Version
 
         ctx = make_ctx(
@@ -114,7 +114,7 @@ class TestAutoSelectorDemo:
 
     def test_boundary_at_exactly_vlm_threshold_routes_to_foil(self):
         # size_bytes < FOIL_VLM_THRESHOLD -> ministral; == threshold falls to the >= branch.
-        import auto_selector_demo
+        from config import auto_selector_demo
         from config.loader import VERSION_CONFIGS, Version
 
         ctx = make_ctx(
@@ -125,7 +125,7 @@ class TestAutoSelectorDemo:
         assert selection.version == Version("foil")
 
     def test_large_file_routes_to_xberg(self):
-        import auto_selector_demo
+        from config import auto_selector_demo
         from config.loader import VERSION_CONFIGS, Version
 
         ctx = make_ctx(
