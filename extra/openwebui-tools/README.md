@@ -9,27 +9,37 @@ own uv project for local tests.
 Lets a vision model look at the images referenced in documents converted by MarkGate
 (`![](imgs/<16 hex>.<ext>)` links), fetched from MarkGate's cache with `POST /images`.
 
-- The model only passes image ids. For each id the tool finds the conversation document that
-  references it (chat files, folder knowledge, model knowledge bases) and that document's
-  `source_sha256` / `extraction_engine`, first found of:
-  1. the MarkGate header at the top of its stored Markdown
-     (`<!-- markgate: source_sha256=… extraction_engine=… -->`) — kept by every re-index;
-  2. the MarkGate metadata Open WebUI stored on its vector-DB chunks — lost when Open WebUI
-     re-indexes from the stored text: content edited in the UI, or a knowledge re-index whose
-     re-extraction failed (MarkGate unreachable, upload file gone);
-  3. the sha256 Open WebUI computed itself at upload (`file.meta.file_hash`), engine unknown (the
-     `engines` valve is tried) — non-text files only: a text upload may be a re-ingested MarkGate
-     export, whose own hash is not the source document's.
+- The model passes the image names as written in the links (`imgs/<id>.<ext>`) and `file_id`:
+  the Open WebUI id of the file it read them in, which every builtin tool showing document text
+  gives (`query_knowledge_files`, `view_file`, `grep_knowledge_files`). For each image the tool
+  tries, in order, until MarkGate returns it (each step only if the previous ones missed):
+  1. the `source_sha256` the model passed, if any;
+  2. the file named by `file_id`, if the user may read it (attached to the chat, in one of its
+     knowledge bases, or Open WebUI's own access rules): its sha256 candidates, in the order of
+     the `hash_priority` valve:
+     - `markgate` (default): the MarkGate header at the top of its stored Markdown
+       (`<!-- markgate: source_sha256=… extraction_engine=… -->`), exact when present;
+     - `owui`: the sha256 Open WebUI computed at upload (`file.meta.file_hash`), engine unknown
+       (the `engines` valve is tried): right for a document converted by MarkGate at upload,
+       wrong for an uploaded MarkGate export (`.md`);
+  3. no usable `file_id`, or MarkGate has nothing for it: the files whose text references the
+     image, first among the chat's own files (attached, and those whose id appears in the
+     messages: tool results of earlier turns; Open WebUI does not pass a tool the results of the
+     current turn), then among every file of its knowledge bases (folder, model). The database
+     checks the texts and returns only file ids; hits are tried one at a time.
 
-  The model may also pass `source_sha256` itself.
-- Ids from several documents in one call → one `POST /images` per (sha256, engine).
+  A file is read once per call, without its text (owner, `meta`, first 4 KB of the Markdown for
+  the header); the uploaded file itself is never read. The text search is one PostgreSQL query
+  (Open WebUI's models would load every text of the knowledge bases); on another database, or if
+  Open WebUI's schema changes, the tool falls back to its models, scanning in a thread.
+- Images of one source in one call → one `POST /images` per (sha256, engine).
 - An image no longer in MarkGate's cache is reported as final (`missing`), with instructions not to
   ask again; repeated requests within 10 minutes don't reach MarkGate.
 - Open WebUI only talks to MarkGate, never to S3, and never re-reads uploaded files.
 
 ### Deployment
 
-Requires Open WebUI ≥ 0.13.5 and MarkGate ≥ 0.1.7 (Markdown header).
+Requires Open WebUI ≥ 0.13.5 (tested on 0.14.0, Postgres + pgvector) and MarkGate ≥ 0.1.7 (Markdown header).
 
 1. MarkGate: set `CLIENT_API_KEY_IMAGES` in `.env_secret`.
 2. Open WebUI → Workspace → Tools → new tool, paste `markgate_images_tool.py`.
@@ -45,7 +55,9 @@ Requires Open WebUI ≥ 0.13.5 and MarkGate ≥ 0.1.7 (Markdown header).
 5. Optional: `RAG_SOURCE_METADATA_KEYS=source_sha256,extraction_engine` (Open WebUI environment)
    shows the sha256/engine to the model on every retrieved `<source>` tag. The tool does not need it.
 
-Documents ingested before MarkGate 0.1.7 must be re-processed to get the header.
+Documents ingested before MarkGate 0.1.7 have no header: the tool uses the sha256 Open WebUI
+computed at upload (`file.meta.file_hash`), which is the same as MarkGate's for a document
+converted at upload. Re-processing them adds the header.
 
 ### Images stored by Open WebUI
 

@@ -1,7 +1,7 @@
 """
 title: MarkGate Images
 author: runyournode
-version: 0.1.0
+version: 0.4.0
 license: Apache-2.0
 required_open_webui_version: 0.13.5
 description: Lets a vision model look at the images referenced in documents converted by MarkGate (imgs/<id>.<ext> links), fetched from MarkGate's cache through POST /images.
@@ -13,17 +13,31 @@ description: Lets a vision model look at the images referenced in documents conv
 # "imgs/<first 16 hex of sha256(image)>.<ext>". POST /images serves them back from MarkGate's
 # cache given the source document's sha256 and the backend ("engine") that produced them.
 #
-# This tool finds, for each requested image id, which document of the conversation references it
-# and which sha256/engine that document has — from the MarkGate header at the top of the stored
-# Markdown ("<!-- markgate: source_sha256=... extraction_engine=... -->"), else from the
-# MarkGate metadata open-webui stored on the document's chunks, else (non-text uploads) from the
-# sha256 open-webui computed itself at upload (file.meta.file_hash). Ids are grouped per document, one
-# POST /images per (sha256, engine), and the images are returned as data URIs: open-webui
+# The model passes the image ids as written in the links (with their extension) and the
+# open-webui id of the file it read them in (`file_id`: every built-in tool that shows document
+# text gives it: query_knowledge_files, view_file, grep_knowledge_files). For each image the tool
+# tries, in order, until MarkGate returns it:
+#   1. the sha256 the model gave (`source_sha256`), if any;
+#   2. the file named by `file_id`, if the user may read it: its sha256 candidates, in the order
+#      of the `hash_priority` valve:
+#        - "markgate": the MarkGate header at the top of its stored Markdown
+#          ("<!-- markgate: source_sha256=... extraction_engine=... -->"), exact when present;
+#        - "owui": the sha256 open-webui computed at upload (file.meta.file_hash): right for a
+#          document converted by MarkGate at upload, wrong for an uploaded MarkGate export (.md);
+#   3. no usable file_id, or MarkGate has nothing for it: a search for the files whose text
+#      references the image, first among the conversation's own files (attached ones, and those
+#      whose id appears in the messages: results of tools called in earlier turns; those of the
+#      current turn are not passed to tools), then among all the files of its knowledge bases
+#      (folder and model). The database checks the texts and returns only file ids; the hits are
+#      resolved one at a time as above.
+# Each step is only computed if the previous ones failed. Requests are grouped per
+# (sha256, engine): one POST /images each. The images are returned as data URIs: open-webui
 # (>= 0.13.5, native function calling, model with Vision) hands them to the model right after the
 # tool result.
 #
-# open-webui only ever talks to MarkGate (never to S3), and never re-reads uploaded files: a purged
-# upload directory has no effect.
+# The sha256 is read from open-webui's database (file row), never recomputed: the uploaded file
+# itself is never read, so a purged upload storage has no effect. open-webui only ever talks to
+# MarkGate (never to S3).
 #
 # Setup: Valves -> markgate_base_url + api_key (MarkGate's CLIENT_API_KEY_IMAGES). Enable the
 # tool on the model; keep function calling "Native" (default) and the Vision capability on.
@@ -34,7 +48,7 @@ import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import aiohttp
 from pydantic import BaseModel, Field
@@ -60,13 +74,40 @@ _ENGINE_EXTENSIONS: dict[str, tuple[str, ...]] = {
 _DEFAULT_EXTENSIONS = ("jpg", "png")
 
 _MISSING_TTL_S = 600.0
+_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_MAX_MESSAGE_FILE_IDS = 100
 
 
-class _Doc(NamedTuple):
-    name: str
+class _Source(NamedTuple):
+    """A candidate source document: its sha256, engine if known, open-webui file name."""
+
     sha: str
     engine: str | None
-    text: str
+    document: str | None
+
+
+class _File(NamedTuple):
+    """An open-webui file to resolve into _Source's when its turn comes."""
+
+    id: str
+    check_access: bool
+
+
+class _Search(NamedTuple):
+    """Marker: search files for the image when its turn comes: "conversation" (attached files,
+    file ids seen in the messages) or "knowledge" (every file of the knowledge bases)."""
+
+    scope: str
+
+
+class _FileRow(NamedTuple):
+    """What the tool reads of an open-webui file: never its whole text."""
+
+    id: str
+    user_id: str | None
+    filename: str | None
+    meta: dict | None
+    head: str  # first _HEADER_SCAN_CHARS characters of the stored Markdown
 
 
 class _Attempt(NamedTuple):
@@ -93,6 +134,13 @@ class Tools:
             default="",
             description="Bearer token for POST /images (MarkGate's CLIENT_API_KEY_IMAGES).",
         )
+        hash_priority: Literal["markgate", "owui"] = Field(
+            default="markgate",
+            description="sha256 tried first for a file: 'markgate' = the MarkGate header of its "
+            "stored Markdown (exact when present), 'owui' = the hash open-webui computed at upload "
+            "(wrong for an uploaded MarkGate export). The other one is tried if MarkGate does not "
+            "have the image.",
+        )
         engines: str = Field(
             default="foil,docling",
             description="Engines tried, in order, when a document's engine is unknown.",
@@ -101,9 +149,10 @@ class Tools:
             default=6, ge=1, le=50, description="Max images returned per call."
         )
         max_documents: int = Field(
-            default=200,
+            default=20,
             ge=1,
-            description="Max conversation/knowledge documents scanned to locate images.",
+            description="Last-resort search (no usable file_id): max files referencing an image "
+            "kept as candidates; they are resolved one at a time, only while MarkGate misses.",
         )
         timeout_s: float = Field(default=30.0, gt=0, description="HTTP timeout (s).")
         verify_ssl: bool = Field(
@@ -120,11 +169,14 @@ class Tools:
     async def get_document_images(
         self,
         image_ids: list[str],
+        file_id: str = "",
         source_sha256: str = "",
         engine: str = "",
+        __user__: dict | None = None,
         __files__: list | None = None,
         __metadata__: dict | None = None,
         __model__: dict | None = None,
+        __messages__: list | None = None,
         __event_emitter__: Callable[[dict], Awaitable[None]] | None = None,
     ) -> dict:
         """
@@ -132,11 +184,12 @@ class Tools:
         Documents converted by MarkGate reference their images as Markdown links like
         `![](imgs/6f715daebc26828f.jpg)`; the 16 hex characters are the image id.
         Call this ONLY when answering the user requires the visual content of such an image (a chart, diagram, photo, scanned table, figure...) and the surrounding text is not enough. Do not call it "just in case".
-        Images from several documents can be requested in one call: the tool finds the right document for each image.
+        Always pass `file_id`: the id of the file in which you read the image links (images from several files: one call per file).
         The images you get are attached right after this tool's result, in the order of the `found` list.
         `missing`, `unresolved` and `invalid` are FINAL: those images are not available (no longer in MarkGate's cache, or not referenced by any document of this conversation). Never call the tool again for them: answer from the text and tell the user the image is unavailable (re-processing the source document makes it available again). If `retry` is false, do not call this tool again for these images in this answer (only `skipped` ids may be requested in a new call).
-        :param image_ids: Image ids exactly as written in the Markdown links: the 16 hex characters, with or without the `imgs/` prefix and extension (e.g. "6f715daebc26828f" or "imgs/6f715daebc26828f.jpg"). Never invent an id. At most a few per call.
-        :param source_sha256: Optional. Leave empty: the tool finds the source document itself. Only set it if you read it verbatim (64 hex characters) from a `source_sha256` attribute of a <source> tag or from a `<!-- markgate: source_sha256=... -->` header at the top of the document. Never guess it.
+        :param image_ids: Image file names exactly as written in the Markdown links, with their extension: "<id>.<ext>" or "imgs/<id>.<ext>" (e.g. "imgs/6f715daebc26828f.jpg"). Never invent an id. At most a few per call.
+        :param file_id: The open-webui id (a UUID) of the file whose text contains the `imgs/<id>` links, copied verbatim from the tool result you read them in: the `file_id` field of query_knowledge_files results, the `id` field of view_file, or the first column of grep_knowledge_files lines. Leave it empty only if you do not have it.
+        :param source_sha256: Optional. Leave empty. Only set it if you read it verbatim (64 hex characters) from a `source_sha256` attribute of a <source> tag or from a `<!-- markgate: source_sha256=... -->` header at the top of the document. Never guess it.
         :param engine: Optional. Leave empty unless you read it verbatim as `extraction_engine` next to the sha256 (e.g. "foil", "docling").
         """
         started = time.monotonic()
@@ -178,21 +231,36 @@ class Tools:
             )
         engine = (engine or "").strip().lower() or None
 
-        # 2. Locate the documents that reference each id.
+        # 2. Per image, a queue of candidates, resolved lazily (only when the previous ones
+        #    missed): the sha the model gave, the file it named, then the last-resort search.
         await emit(f"Locating {len(ids)} image(s)…")
-        docs = await self._conversation_documents(__files__, __metadata__, __model__)
-        plans = {
-            image_id: self._attempts(image_id, ext, sha, engine, docs)
-            for image_id, ext in ids
-        }
-        unresolved = [i for i, attempts in plans.items() if not attempts]
+        wanted = [i for i, _ in ids]
+        resolver = _Resolver(
+            self.valves,
+            _scope(__files__, __metadata__, __model__),
+            _message_file_ids(__messages__, wanted),
+            __user__ or {},
+            wanted,
+        )
+        head: list[Any] = []
+        if sha:
+            head.append(_Source(sha, engine, None))
+        file_id = (file_id or "").strip()
+        if file_id:
+            head.append(_File(file_id, True))
+        head += [_Search("conversation"), _Search("knowledge")]
+        queues = {i: list(head) for i, _ in ids}
+        exts = dict(ids)
+        seen: dict[str, set[tuple[str, str]]] = {i: set() for i, _ in ids}
+        attempted: set[str] = set()
 
-        # 3. Query MarkGate, one request per (sha, engine), falling back to the next candidate
-        #    document/engine for ids still missing.
+        # 3. Query MarkGate, one request per (sha, engine) per round; ids still missing move on
+        #    to their next candidate.
         found: dict[str, dict] = {}
         missing: list[str] = []
+        unresolved: list[str] = []
         unavailable: list[str] = []
-        pending = {i: list(a) for i, a in plans.items() if a}
+        pending = [i for i, _ in ids]
         now = time.monotonic()
         self._expire_missing_cache(now)
         try:
@@ -202,11 +270,22 @@ class Tools:
                 while pending:
                     groups: dict[tuple[str, str], list[tuple[str, _Attempt]]] = {}
                     for image_id in list(pending):
-                        attempt = self._next_attempt(image_id, pending)
+                        attempt = await self._next_attempt(
+                            image_id,
+                            exts[image_id],
+                            engine,
+                            queues[image_id],
+                            seen[image_id],
+                            resolver,
+                            attempted,
+                        )
                         if attempt is None:
-                            missing.append(image_id)
-                            del pending[image_id]
+                            (missing if image_id in attempted else unresolved).append(
+                                image_id
+                            )
+                            pending.remove(image_id)
                             continue
+                        attempted.add(image_id)
                         groups.setdefault((attempt.sha, attempt.engine), []).append(
                             (image_id, attempt)
                         )
@@ -233,15 +312,15 @@ class Tools:
                                     "document": attempt.document,
                                     **payload[image_id],
                                 }
-                                del pending[image_id]
+                                pending.remove(image_id)
                             elif outcome == "unavailable":
                                 unavailable.append(image_id)
-                                del pending[image_id]
+                                pending.remove(image_id)
                             elif outcome == "ok":
                                 self._missing_cache[
                                     (group_sha, attempt.engine, image_id)
                                 ] = now
-                            # "unsupported" or missing: next attempt on the next round
+                            # "unsupported" or missing: next candidate on the next round
         except _FatalError as e:
             await emit(e.message, done=True)
             return _final(e.status, e.message)
@@ -249,6 +328,7 @@ class Tools:
         # 4. Result, in the requested order.
         ordered_found = [found[i] for i, _ in ids if i in found]
         missing = [i for i, _ in ids if i in missing]
+        unresolved = [i for i, _ in ids if i in unresolved]
         status = (
             "ok"
             if len(ordered_found) == len(ids) and not invalid
@@ -300,67 +380,66 @@ class Tools:
             return [engine]
         return [e.strip().lower() for e in self.valves.engines.split(",") if e.strip()]
 
-    def _attempts(
+    async def _next_attempt(
         self,
         image_id: str,
         ext: str | None,
-        sha: str,
         engine: str | None,
-        docs: list[_Doc],
-    ) -> list[_Attempt]:
-        """Ordered (sha, engine, names) to try for one image id: the sha given by the model first,
-        then each conversation document whose Markdown references the id, then documents whose
-        text is unknown. Several documents may hold the same image (content-named): any works."""
-        attempts: list[_Attempt] = []
-        seen: set[tuple[str, str]] = set()
-
-        def add(
-            doc_sha: str, doc_engine: str | None, doc_ext: str | None, name: str | None
-        ):
-            for eng in self._engines(engine or doc_engine):
-                if (doc_sha, eng) in seen:
-                    continue
-                exts = _ENGINE_EXTENSIONS.get(eng, _DEFAULT_EXTENSIONS)
-                wanted = doc_ext or ext
-                if wanted:
-                    if wanted == "jpeg":
-                        wanted = "jpg"
-                    if wanted not in exts:
-                        continue
-                    exts = (wanted,)
-                seen.add((doc_sha, eng))
-                attempts.append(
-                    _Attempt(
-                        doc_sha, eng, tuple(f"imgs/{image_id}.{e}" for e in exts), name
-                    )
-                )
-
-        if sha:
-            doc = next((d for d in docs if d.sha == sha), None)
-            add(
-                sha,
-                doc.engine if doc else None,
-                _ext_in(doc.text, image_id) if doc else None,
-                doc.name if doc else None,
-            )
-        for doc in docs:
-            if doc.text and image_id in doc.text:
-                add(doc.sha, doc.engine, _ext_in(doc.text, image_id), doc.name)
-        for doc in docs:
-            if not doc.text:
-                add(doc.sha, doc.engine, None, doc.name)
-        return attempts
-
-    def _next_attempt(
-        self, image_id: str, pending: dict[str, list[_Attempt]]
+        queue: list[Any],
+        seen: set[tuple[str, str]],
+        resolver: "_Resolver",
+        attempted: set[str],
     ) -> _Attempt | None:
-        """Pop the next attempt not already known to miss this image."""
-        attempts = pending[image_id]
-        while attempts:
-            attempt = attempts.pop(0)
-            if (attempt.sha, attempt.engine, image_id) not in self._missing_cache:
-                return attempt
+        """Pop the next attempt for one image, resolving candidates (file, search) only when
+        their turn comes. Skips (sha, engine) already tried for this image or known to miss it;
+        a skip for a known miss counts as an attempt (the image is then `missing`, not
+        `unresolved`)."""
+        while queue:
+            item = queue.pop(0)
+            if isinstance(item, _Attempt):
+                if (item.sha, item.engine, image_id) not in self._missing_cache:
+                    return item
+                attempted.add(image_id)
+            elif isinstance(item, _Source):
+                queue[:0] = self._expand(image_id, ext, engine, item, seen)
+            elif isinstance(item, _File):
+                queue[:0] = await resolver.file_sources(item)
+            elif isinstance(item, _Search):
+                queue[:0] = await resolver.search(item.scope, image_id)
         return None
+
+    def _expand(
+        self,
+        image_id: str,
+        ext: str | None,
+        engine: str | None,
+        source: _Source,
+        seen: set[tuple[str, str]],
+    ) -> list[_Attempt]:
+        """One attempt per engine for a source: the engine given by the model, else the one the
+        source names, else the valve engines. The extension is the one the model gave (only names
+        the engine accepts are sent), else the engine's usual extensions."""
+        if ext == "jpeg":
+            ext = "jpg"
+        attempts = []
+        for eng in self._engines(engine or source.engine):
+            if (source.sha, eng) in seen:
+                continue
+            exts = _ENGINE_EXTENSIONS.get(eng, _DEFAULT_EXTENSIONS)
+            if ext:
+                if ext not in exts:
+                    continue
+                exts = (ext,)
+            seen.add((source.sha, eng))
+            attempts.append(
+                _Attempt(
+                    source.sha,
+                    eng,
+                    tuple(f"imgs/{image_id}.{e}" for e in exts),
+                    source.document,
+                )
+            )
+        return attempts
 
     def _expire_missing_cache(self, now: float) -> None:
         for key, at in list(self._missing_cache.items()):
@@ -432,124 +511,313 @@ class Tools:
             )
         return "ok", out
 
-    # ------------------------------------------------------------------------------------------
-    # Conversation documents (read-only, open-webui database and vector DB; never uploads or S3)
-    # ------------------------------------------------------------------------------------------
 
-    async def _conversation_documents(
-        self, files: list | None, metadata: dict | None, model: dict | None
-    ) -> list[_Doc]:
+# ----------------------------------------------------------------------------------------------
+# Candidate sources (read-only: open-webui's database through its models; never uploads or S3)
+# ----------------------------------------------------------------------------------------------
+
+
+class _Resolver:
+    """Resolves the candidates of one call lazily, each at most once (shared by its images)."""
+
+    def __init__(
+        self,
+        valves: Any,
+        scope: tuple[list[str], list[str]],
+        message_file_ids: list[str],
+        user: dict,
+        image_ids: list[str],
+    ):
+        self._valves = valves
+        self._file_ids, self._knowledge_ids = scope
+        self._message_file_ids = message_file_ids
+        self._user = user
+        self._image_ids = image_ids
+        self._files: dict[str, list[_Source]] = {}
+        self._hits: dict[str, dict[str, list[str]]] = {}
+
+    async def file_sources(self, item: _File) -> list[_Source]:
+        if item.id not in self._files:
+            self._files[item.id] = await self._file_sources(item)
+        return list(self._files[item.id])
+
+    async def _file_sources(self, item: _File) -> list[_Source]:
+        """sha256 candidates of one open-webui file, in the valve's priority order: one read of
+        its row by primary key (owner, meta, start of the text)."""
         try:
-            from open_webui.models.files import Files
-        except Exception as e:  # not running inside open-webui
-            log.warning("open-webui Files model unavailable: %s", e)
+            f = await _read_file(item.id)
+        except Exception as e:
+            log.warning("MarkGate images: file %s unavailable: %s", item.id, e)
+            return []
+        if f is None:
+            log.info("MarkGate images: no file %r", item.id)
+            return []
+        if item.check_access and not await _can_read(
+            f, self._file_ids, self._knowledge_ids, self._user
+        ):
+            log.warning("MarkGate images: file %s not readable by the user", item.id)
             return []
 
-        file_ids: list[str] = []
-        knowledge_ids: list[str] = []
-
-        def collect(items: Any) -> None:
-            for item in items or []:
-                if not isinstance(item, dict):
-                    continue
-                kind = item.get("type")
-                if kind == "file" or (kind is None and item.get("file")):
-                    file_id = item.get("id") or (item.get("file") or {}).get("id")
-                    if file_id:
-                        file_ids.append(file_id)
-                elif kind == "collection" and item.get("id") and not item.get("legacy"):
-                    knowledge_ids.append(item["id"])
-                if isinstance(item.get("files"), list):
-                    collect(item["files"])
-
-        metadata = metadata or {}
-        collect(files)
-        collect(metadata.get("files"))
-        collect(metadata.get("folder_knowledge"))
-        collect(((model or {}).get("info") or {}).get("meta", {}).get("knowledge"))
-
-        file_models: dict[str, Any] = {}
-        if knowledge_ids:
-            try:
-                from open_webui.models.knowledge import Knowledges
-
-                for knowledge_id in dict.fromkeys(knowledge_ids):
-                    for f in await Knowledges.get_files_by_id(knowledge_id) or []:
-                        file_models.setdefault(f.id, f)
-            except Exception as e:
-                log.warning("Knowledge files unavailable: %s", e)
-
-        docs: list[_Doc] = []
-        for file_id in dict.fromkeys([*file_ids, *file_models]):
-            if len(docs) >= self.valves.max_documents:
-                break
-            try:
-                f = file_models.get(file_id) or await Files.get_file_by_id(file_id)
-            except Exception as e:
-                log.warning("File %s unavailable: %s", file_id, e)
-                continue
-            if f is None:
-                continue
-            doc = await self._document(f)
-            if doc is not None:
-                docs.append(doc)
-        return docs
-
-    async def _document(self, f: Any) -> _Doc | None:
-        """sha/engine of one open-webui file, first found of:
-
-        1. the MarkGate header of its stored Markdown;
-        2. the MarkGate metadata on its vector-DB chunks (lost when open-webui re-indexes from the
-           stored text: content edited in the UI, or a knowledge re-index whose re-extraction
-           failed);
-        3. the sha256 open-webui computed itself at upload (`file.meta.file_hash`), engine unknown
-           (the valve engines are tried). Only for non-text files: a text upload may be a
-           re-ingested MarkGate export, whose own hash is not the source document's.
-
-        None if none applies (not converted by MarkGate, or nothing left to identify it)."""
-        text = ((getattr(f, "data", None) or {}).get("content")) or ""
-        name = getattr(f, "filename", None) or getattr(f, "id", "?")
-        m = _HEADER_RE.search(text[:_HEADER_SCAN_CHARS])
+        name = f.filename or f.id
+        sources: dict[str, _Source] = {}
+        m = _HEADER_RE.search(f.head)
         if m:
-            return _Doc(name, m["sha"], m["engine"].lower(), text)
-        meta = await _chunk_metadata(f.id)
-        sha = str(meta.get("source_sha256") or "").lower()
-        if _SHA256_RE.match(sha):
-            engine = str(meta.get("extraction_engine") or "").lower() or None
-            return _Doc(name, sha, engine, text)
-        file_meta = getattr(f, "meta", None) or {}
-        file_hash = str(file_meta.get("file_hash") or "").lower()
-        content_type = str(file_meta.get("content_type") or "").lower()
-        if _SHA256_RE.match(file_hash) and not content_type.startswith("text/"):
-            return _Doc(name, file_hash, None, text)
-        return None
+            sources["markgate"] = _Source(m["sha"], m["engine"].lower(), name)
+        file_hash = str((f.meta or {}).get("file_hash") or "").lower()
+        if _SHA256_RE.match(file_hash):
+            same = "markgate" in sources and sources["markgate"].sha == file_hash
+            if not same:  # same sha: keep the header's, which names the engine
+                sources["owui"] = _Source(file_hash, None, name)
+        order = (
+            ("owui", "markgate")
+            if self._valves.hash_priority == "owui"
+            else ("markgate", "owui")
+        )
+        return [sources[k] for k in order if k in sources]
+
+    async def search(self, scope: str, image_id: str) -> list[_File]:
+        """Files of `scope` whose text references the image, as candidates. One search per scope
+        for all the images of the call, run only if some image gets this far.
+
+        - "conversation": the attached files and the file ids seen in the messages; those come
+          from tool results the user saw, their access is checked when resolved;
+        - "knowledge": every file of the conversation's knowledge bases (folder, model)."""
+        if scope not in self._hits:
+            if scope == "conversation":
+                file_ids = list(
+                    dict.fromkeys([*self._file_ids, *self._message_file_ids])
+                )
+                knowledge_ids: list[str] = []
+            else:
+                file_ids, knowledge_ids = [], self._knowledge_ids
+            self._hits[scope] = await _search(
+                file_ids, knowledge_ids, self._image_ids, self._valves.max_documents
+            )
+        checked = scope == "conversation"
+        return [
+            _File(f, checked and f not in self._file_ids)
+            for f in self._hits[scope].get(image_id, [])
+        ]
 
 
-async def _chunk_metadata(file_id: str) -> dict:
+def _scope(
+    files: list | None, metadata: dict | None, model: dict | None
+) -> tuple[list[str], list[str]]:
+    """(file ids, knowledge base ids) of the conversation: attached files, folder knowledge,
+    model knowledge."""
+    file_ids: list[str] = []
+    knowledge_ids: list[str] = []
+
+    def collect(items: Any) -> None:
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("type")
+            if kind == "file" or (kind is None and item.get("file")):
+                file_id = item.get("id") or (item.get("file") or {}).get("id")
+                if file_id:
+                    file_ids.append(file_id)
+            elif kind == "collection" and item.get("id") and not item.get("legacy"):
+                knowledge_ids.append(item["id"])
+            if isinstance(item.get("files"), list):
+                collect(item["files"])
+
+    metadata = metadata or {}
+    collect(files)
+    collect(metadata.get("files"))
+    collect(metadata.get("folder_knowledge"))
+    collect(((model or {}).get("info") or {}).get("meta", {}).get("knowledge"))
+    return list(dict.fromkeys(file_ids)), list(dict.fromkeys(knowledge_ids))
+
+
+def _message_file_ids(messages: list | None, image_ids: list[str]) -> list[str]:
+    """UUIDs written in the messages (file ids shown by tools such as query_knowledge_files,
+    view_file, grep_knowledge_files in earlier turns), those of messages that mention a
+    requested image first. Other UUIDs (chats, knowledge bases...) match no file: harmless."""
+    first: list[str] = []
+    rest: list[str] = []
+    for message in messages or []:
+        text = _flatten(message)
+        found = _UUID_RE.findall(text.lower())
+        (first if any(i in text for i in image_ids) else rest).extend(found)
+    ids = list(dict.fromkeys([*first, *rest]))[:_MAX_MESSAGE_FILE_IDS]
+    log.debug(
+        "MarkGate images: %d messages, %d uuid(s), %d in messages mentioning the image(s)",
+        len(messages or []),
+        len(ids),
+        len(dict.fromkeys(first)),
+    )
+    return ids
+
+
+def _flatten(value: Any) -> str:
+    """All the text of a message (content as a string or parts, tool calls...)."""
+    if isinstance(value, str):
+        return "" if value.startswith("data:") else value  # skip inline images
+    if isinstance(value, dict):
+        return "\n".join(_flatten(v) for v in value.values())
+    if isinstance(value, list):
+        return "\n".join(_flatten(v) for v in value)
+    return ""
+
+
+async def _read_file(file_id: str) -> _FileRow | None:
+    """Owner, name, meta and the first characters of the text of one file. A targeted query:
+    open-webui's Files.get_file_by_id would load the whole text (up to several MB) for a
+    header that sits at the top. Falls back to it if the query fails (schema changed)."""
     try:
-        from open_webui.retrieval.vector import factory
+        from open_webui.internal.db import get_async_db_context
+        from open_webui.models.files import File
+        from sqlalchemy import func, select
 
-        client = (
-            factory.get_vector_db_client()
-            if hasattr(factory, "get_vector_db_client")
-            else factory.VECTOR_DB_CLIENT
-        )
-        result = await asyncio.to_thread(
-            client.query,
-            collection_name=f"file-{file_id}",
-            filter={"file_id": file_id},
-            limit=1,
-        )
-        if result and result.metadatas and result.metadatas[0]:
-            return dict(result.metadatas[0][0] or {})
+        stmt = select(
+            File.id,
+            File.user_id,
+            File.filename,
+            File.meta,
+            func.substr(File.data["content"].as_string(), 1, _HEADER_SCAN_CHARS),
+        ).where(File.id == file_id)
+        async with get_async_db_context() as db:
+            row = (await db.execute(stmt)).first()
+        return _FileRow(row[0], row[1], row[2], row[3], row[4] or "") if row else None
     except Exception as e:
-        log.debug("No chunk metadata for file %s: %s", file_id, e)
-    return {}
+        log.warning("MarkGate images: targeted file read failed (%s), full read", e)
+    from open_webui.models.files import Files
+
+    f = await Files.get_file_by_id(file_id)
+    if f is None:
+        return None
+    text = ((f.data or {}).get("content")) or ""
+    return _FileRow(f.id, f.user_id, f.filename, f.meta, text[:_HEADER_SCAN_CHARS])
 
 
-def _ext_in(text: str, image_id: str) -> str | None:
-    m = re.search(rf"imgs/{image_id}\.([a-z0-9]{{2,5}})", text) if text else None
-    return m.group(1) if m else None
+async def _search(
+    file_ids: list[str], knowledge_ids: list[str], image_ids: list[str], limit: int
+) -> dict[str, list[str]]:
+    if not (file_ids or knowledge_ids):
+        return {}
+    try:
+        return await _search_sql(file_ids, knowledge_ids, image_ids, limit)
+    except Exception as e:  # not PostgreSQL, or open-webui's schema changed
+        log.warning("MarkGate images: SQL search failed (%s), scanning", e)
+    try:
+        return await _search_scan(file_ids, knowledge_ids, image_ids, limit)
+    except Exception as e:  # not running inside open-webui
+        log.warning("MarkGate images: files unavailable: %s", e)
+        return {}
+
+
+async def _can_read(
+    f: Any, file_ids: list[str], knowledge_ids: list[str], user: dict
+) -> bool:
+    """A file named by the model is used only if it belongs to the conversation (attached, or in
+    one of its knowledge bases) or the user may read it in open-webui (its own access rules)."""
+    user_id = user.get("id")
+    if (
+        f.id in file_ids
+        or (user_id and f.user_id == user_id)
+        or user.get("role") == "admin"
+    ):
+        return True
+    try:
+        from open_webui.models.knowledge import Knowledges
+
+        for knowledge_id in knowledge_ids:
+            if await Knowledges.has_file(knowledge_id, f.id):
+                return True
+    except Exception as e:
+        log.debug("Knowledge membership check failed: %s", e)
+    try:
+        from open_webui.models.users import Users
+        from open_webui.utils.access_control.files import has_access_to_file
+
+        u = await Users.get_user_by_id(user_id) if user_id else None
+        return bool(u) and await has_access_to_file(f.id, "read", u)
+    except Exception as e:
+        log.debug("Access check failed for file %s: %s", f.id, e)
+        return False
+
+
+async def _search_sql(
+    file_ids: list[str], knowledge_ids: list[str], image_ids: list[str], limit: int
+) -> dict[str, list[str]]:
+    """{image id: ids of the files in scope whose stored text references it}, attached files
+    first, at most `limit` per image. Done in PostgreSQL rather than through open-webui's models:
+    those would load every text of the knowledge bases into open-webui (tens of MB, CPU and
+    event loop); here only file ids come back.
+
+    The scope is selected first, behind an `OFFSET 0` fence, so that `data->>'content'` is decoded
+    once per file in scope rather than once per condition on every file of the instance."""
+    from open_webui.internal.db import get_async_db_context
+    from open_webui.models.files import File
+    from open_webui.models.knowledge import KnowledgeFile
+    from sqlalchemy import case, func, or_, select
+
+    scope = []
+    if file_ids:
+        scope.append(File.id.in_(file_ids))
+    if knowledge_ids:
+        scope.append(
+            File.id.in_(
+                select(KnowledgeFile.file_id).where(
+                    KnowledgeFile.knowledge_id.in_(knowledge_ids)
+                )
+            )
+        )
+    files = (
+        select(
+            File.id.label("id"),
+            File.data["content"].as_string().label("content"),
+        )
+        .where(or_(*scope))
+        .offset(0)
+        .subquery()
+    )
+    refs = [func.strpos(files.c.content, i) > 0 for i in image_ids]
+    stmt = select(files.c.id, *refs).where(or_(*refs)).limit(limit * len(image_ids))
+    if file_ids:
+        stmt = stmt.order_by(case((files.c.id.in_(file_ids), 0), else_=1))
+    async with get_async_db_context() as db:
+        if db.get_bind().dialect.name != "postgresql":
+            raise RuntimeError("not PostgreSQL")
+        rows = (await db.execute(stmt)).all()
+
+    hits: dict[str, list[str]] = {i: [] for i in image_ids}
+    for row in rows:
+        for image_id, hit in zip(image_ids, row[1:]):
+            if hit and len(hits[image_id]) < limit:
+                hits[image_id].append(row[0])
+    return hits
+
+
+async def _search_scan(
+    file_ids: list[str], knowledge_ids: list[str], image_ids: list[str], limit: int
+) -> dict[str, list[str]]:
+    """Same as _search_sql through open-webui's models: fallback for another database or if the
+    query no longer matches open-webui's schema. Loads every file of the knowledge bases (CPU,
+    RAM); the text scan runs in a thread so it does not block the event loop."""
+    from open_webui.models.files import Files
+    from open_webui.models.knowledge import Knowledges
+
+    models: dict[str, Any] = {}
+    for file_id in file_ids:
+        f = await Files.get_file_by_id(file_id)
+        if f is not None:
+            models.setdefault(f.id, f)
+    for knowledge_id in knowledge_ids:
+        for f in await Knowledges.get_files_by_id(knowledge_id) or []:
+            models.setdefault(f.id, f)
+
+    def scan() -> dict[str, list[str]]:
+        hits: dict[str, list[str]] = {i: [] for i in image_ids}
+        for f in models.values():
+            text = ((f.data or {}).get("content")) or ""
+            for image_id in image_ids:
+                if image_id in text and len(hits[image_id]) < limit:
+                    hits[image_id].append(f.id)
+        return hits
+
+    return await asyncio.to_thread(scan)
 
 
 def _final(status: str, message: str, **extra: Any) -> dict:

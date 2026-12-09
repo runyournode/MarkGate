@@ -30,60 +30,77 @@ def header(sha, engine):
 # ------------------------------------------------------------------------------------------------
 
 
+USER = {"id": "u1", "role": "user"}
+
+
 class FakeFile:
-    def __init__(self, id, filename, content, meta=None):
+    def __init__(self, id, filename, content, meta=None, user_id="u1"):
         self.id, self.filename, self.data = id, filename, {"content": content}
         self.meta = meta or {}
+        self.user_id = user_id
 
 
 FILES: dict[str, FakeFile] = {}
 KNOWLEDGE: dict[str, list[str]] = {}
-CHUNK_META: dict[str, dict] = {}
+READABLE: set[tuple[str, str]] = (
+    set()
+)  # (user id, file id) granted by open-webui's rules
+CALLS: dict[str, int] = {}
+
+
+def count(name):
+    CALLS[name] = CALLS.get(name, 0) + 1
 
 
 class FakeFiles:
     @staticmethod
     async def get_file_by_id(id):
+        count("get_file_by_id")
         return FILES.get(id)
 
 
 class FakeKnowledges:
     @staticmethod
     async def get_files_by_id(knowledge_id):
+        count("knowledge_files")
         return [FILES[i] for i in KNOWLEDGE.get(knowledge_id, [])]
 
+    @staticmethod
+    async def has_file(knowledge_id, file_id):
+        return file_id in KNOWLEDGE.get(knowledge_id, [])
 
-class FakeResult:
-    def __init__(self, metas):
-        self.metadatas = [metas]
+
+class FakeUsers:
+    @staticmethod
+    async def get_user_by_id(id):
+        return types.SimpleNamespace(id=id)
 
 
-class FakeVector:
-    def query(self, collection_name, filter, limit=None):
-        file_id = collection_name.removeprefix("file-")
-        return FakeResult([CHUNK_META[file_id]]) if file_id in CHUNK_META else None
+async def fake_has_access_to_file(file_id, access_type, user):
+    count("has_access_to_file")
+    return (user.id, file_id) in READABLE
 
 
 def install_fake_open_webui():
-    mods = {
-        "open_webui": types.ModuleType("open_webui"),
-        "open_webui.models": types.ModuleType("open_webui.models"),
-        "open_webui.models.files": types.ModuleType("open_webui.models.files"),
-        "open_webui.models.knowledge": types.ModuleType("open_webui.models.knowledge"),
-        "open_webui.retrieval": types.ModuleType("open_webui.retrieval"),
-        "open_webui.retrieval.vector": types.ModuleType("open_webui.retrieval.vector"),
-        "open_webui.retrieval.vector.factory": types.ModuleType(
-            "open_webui.retrieval.vector.factory"
-        ),
-    }
+    # No open_webui.internal.db: the tool's SQL queries fail and it uses its fallbacks through
+    # open-webui's models (Files.get_file_by_id, Knowledges.get_files_by_id), faked here.
+    names = [
+        "open_webui",
+        "open_webui.models",
+        "open_webui.models.files",
+        "open_webui.models.knowledge",
+        "open_webui.models.users",
+        "open_webui.utils",
+        "open_webui.utils.access_control",
+        "open_webui.utils.access_control.files",
+    ]
+    mods = {n: types.ModuleType(n) for n in names}
     mods["open_webui.models.files"].Files = FakeFiles
     mods["open_webui.models.knowledge"].Knowledges = FakeKnowledges
-    mods["open_webui.retrieval.vector.factory"].get_vector_db_client = lambda: (
-        FakeVector()
-    )
-    mods["open_webui.retrieval.vector"].factory = mods[
-        "open_webui.retrieval.vector.factory"
-    ]
+    mods["open_webui.models.users"].Users = FakeUsers
+    mods[
+        "open_webui.utils.access_control.files"
+    ].has_access_to_file = fake_has_access_to_file
     sys.modules.update(mods)
 
 
@@ -148,20 +165,24 @@ async def run(coro_factory):
         await runner.cleanup()
 
 
-def call(files=None, model=None, **kwargs):
+def call(files=None, model=None, user=None, messages=None, valves=None, **kwargs):
     async def go(base):
         t = tool_module.Tools()
         t.valves.markgate_base_url = base
         t.valves.api_key = kwargs.pop("api_key", "k")
+        for k, v in (valves or {}).items():
+            setattr(t.valves, k, v)
         events = []
 
         async def emitter(e):
             events.append(e)
 
         res = await t.get_document_images(
+            __user__=user or USER,
             __files__=files or [],
             __metadata__={},
             __model__=model,
+            __messages__=messages or [],
             __event_emitter__=emitter,
             **kwargs,
         )
@@ -174,15 +195,16 @@ def call(files=None, model=None, **kwargs):
 def reset():
     FILES.clear()
     KNOWLEDGE.clear()
-    CHUNK_META.clear()
+    READABLE.clear()
+    CALLS.clear()
     STORE.clear()
     REQUESTS.clear()
     MODE["status"] = 200
     tool_module.Tools._missing_cache.clear()
 
 
-def add_file(id, name, content, meta=None):
-    FILES[id] = FakeFile(id, name, content, meta)
+def add_file(id, name, content, meta=None, user_id="u1"):
+    FILES[id] = FakeFile(id, name, content, meta, user_id)
     return {"type": "file", "id": id}
 
 
@@ -322,25 +344,51 @@ def test_invalid_sha():
     assert res["status"] == "invalid_sha" and REQUESTS == []
 
 
-def test_chunk_metadata_fallback_without_header():
-    f = add_file("f1", "a.pdf", f"# no header\n![](imgs/{IMG[1]}.jpg)")
-    CHUNK_META["f1"] = {
-        "source_sha256": SHA1,
-        "extraction_engine": "foil",
-        "file_id": "f1",
-    }
+def test_reingested_markdown_header_first():
+    # .md exported from MarkGate then uploaded: the header carries the PDF's sha, file_hash the .md's
+    f = add_file(
+        "f1",
+        "export.md",
+        header(SHA1, "foil") + f"![](imgs/{IMG[1]}.jpg)",
+        meta={"file_hash": SHA_MD, "content_type": "text/markdown"},
+    )
     STORE[(SHA1, "foil")] = {f"imgs/{IMG[1]}.jpg"}
-    res, _ = call([f], image_ids=[IMG[1]])
-    assert res["status"] == "ok"
+    res, _ = call([f], image_ids=[IMG[1]], file_id="f1")
+    assert res["status"] == "ok" and [r["source_sha256"] for r in REQUESTS] == [SHA1]
 
 
-def test_reingested_markdown_uses_original_document_header():
-    # .md exported from MarkGate then uploaded: header carries the PDF's sha; chunk metadata the .md's
-    f = add_file("f1", "export.md", header(SHA1, "foil") + f"![](imgs/{IMG[1]}.jpg)")
-    CHUNK_META["f1"] = {"source_sha256": SHA_MD, "extraction_engine": "xberg"}
+def test_hash_priority_owui_falls_back_to_header():
+    f = add_file(
+        "f1",
+        "export.md",
+        header(SHA1, "foil") + f"![](imgs/{IMG[1]}.jpg)",
+        meta={"file_hash": SHA_MD, "content_type": "text/markdown"},
+    )
     STORE[(SHA1, "foil")] = {f"imgs/{IMG[1]}.jpg"}
-    res, _ = call([f], image_ids=[IMG[1]])
-    assert res["status"] == "ok" and REQUESTS[0]["source_sha256"] == SHA1
+    res, _ = call(
+        [f], image_ids=[f"{IMG[1]}.jpg"], file_id="f1", valves={"hash_priority": "owui"}
+    )
+    # open-webui's hash first (the .md's own here), with every valve engine accepting .jpg
+    assert res["status"] == "ok" and res["found"][0]["source_sha256"] == SHA1
+    assert [(r["source_sha256"], r["engine"]) for r in REQUESTS] == [
+        (SHA_MD, "foil"),
+        (SHA_MD, "docling"),
+        (SHA1, "foil"),
+    ]
+
+
+def test_hash_priority_markgate_falls_back_to_file_hash():
+    # The header names a sha MarkGate does not have: open-webui's hash is tried next
+    f = add_file(
+        "f1",
+        "report.pdf",
+        header(SHA2, "foil") + f"![](imgs/{IMG[1]}.jpg)",
+        meta={"file_hash": SHA1},
+    )
+    STORE[(SHA1, "foil")] = {f"imgs/{IMG[1]}.jpg"}
+    res, _ = call([f], image_ids=[f"{IMG[1]}.jpg"], file_id="f1")
+    assert res["status"] == "ok" and res["found"][0]["source_sha256"] == SHA1
+    assert [r["source_sha256"] for r in REQUESTS] == [SHA2, SHA1]
 
 
 def test_markdown_without_markgate_info_is_unresolved():
@@ -353,16 +401,15 @@ def test_markdown_without_markgate_info_is_unresolved():
     )
 
 
-def test_file_hash_fallback_after_reindex_lost_chunk_metadata():
-    # Header removed and open-webui re-indexed from the stored text: no MarkGate chunk metadata
-    # left, only the sha256 open-webui computed at upload (file.meta.file_hash). Engine unknown.
+def test_file_hash_without_header():
+    # No MarkGate header (document ingested before it existed): the sha256 open-webui computed at
+    # upload (file.meta.file_hash). Engine unknown: the valve engines are tried.
     f = add_file(
         "f1",
         "report.pdf",
         f"# R\n![](imgs/{IMG[1]}.jpg)",
         meta={"file_hash": SHA1.upper(), "content_type": "application/pdf"},
     )
-    CHUNK_META["f1"] = {"file_hash": SHA1, "file_id": "f1"}
     STORE[(SHA1, "foil")] = {f"imgs/{IMG[1]}.jpg"}
     res, _ = call([f], image_ids=[IMG[1]])
     assert res["status"] == "ok" and res["found"][0]["source_sha256"] == SHA1
@@ -370,16 +417,18 @@ def test_file_hash_fallback_after_reindex_lost_chunk_metadata():
     assert [r["engine"] for r in REQUESTS] == ["foil"]
 
 
-def test_file_hash_not_used_for_text_uploads():
-    # A text upload may be a re-ingested MarkGate export: its file_hash is the export's own hash.
+def test_text_upload_without_header_is_missing():
+    # A MarkGate export uploaded without its header: only its own file_hash, unknown to MarkGate.
+    # Tried (MarkGate is the judge), then reported missing.
     f = add_file(
         "f1",
         "export.md",
         f"![](imgs/{IMG[1]}.jpg)",
         meta={"file_hash": SHA_MD, "content_type": "text/markdown"},
     )
-    res, _ = call([f], image_ids=[IMG[1]])
-    assert res["unresolved"] == [IMG[1]] and REQUESTS == []
+    res, _ = call([f], image_ids=[f"{IMG[1]}.jpg"])
+    assert res["missing"] == [IMG[1]] and res["unresolved"] == []
+    assert {r["source_sha256"] for r in REQUESTS} == {SHA_MD}
 
 
 def test_knowledge_collection_from_model():
@@ -407,10 +456,10 @@ def test_s3_down_is_unavailable():
 
 
 def test_unsupported_engine_goes_to_next():
-    f = add_file("f1", "a.pdf", f"![](imgs/{IMG[1]}.png)")
-    CHUNK_META["f1"] = {"source_sha256": SHA1}  # engine unknown -> valve engines
+    # engine unknown (file_hash) -> valve engines; the model gives the extension
+    f = add_file("f1", "a.pdf", f"![](imgs/{IMG[1]}.png)", meta={"file_hash": SHA1})
     STORE[(SHA1, "docling")] = {f"imgs/{IMG[1]}.png"}
-    res, _ = call([f], image_ids=[IMG[1]])
+    res, _ = call([f], image_ids=[f"imgs/{IMG[1]}.png"])
     # foil only accepts .jpg: the .png id is never sent to foil (would be a 422 for the request)
     assert res["status"] == "ok" and [r["engine"] for r in REQUESTS] == ["docling"]
 
@@ -432,7 +481,7 @@ def test_tool_spec_like_open_webui():
     ]
     assert public == ["get_document_images"]
     doc = t.get_document_images.__doc__
-    for p in ("image_ids", "source_sha256", "engine"):
+    for p in ("image_ids", "file_id", "source_sha256", "engine"):
         assert f":param {p}:" in doc
 
 
@@ -453,3 +502,141 @@ def test_retry_flag_only_for_skipped():
     )
     res, _ = call([f], image_ids=["b" * 16])
     assert res["retry"] is False and res["missing"] == ["b" * 16]
+
+
+# ------------------------------------------------------------------------------------------------
+# file_id given by the model
+# ------------------------------------------------------------------------------------------------
+
+
+def kb_model(*knowledge_ids):
+    return {
+        "info": {
+            "meta": {
+                "knowledge": [{"type": "collection", "id": k} for k in knowledge_ids]
+            }
+        }
+    }
+
+
+def test_file_id_is_used_without_search():
+    FILES["k1"] = FakeFile(
+        "k1", "a.pdf", f"![](imgs/{IMG[1]}.jpg)", {"file_hash": SHA1}
+    )
+    FILES["k2"] = FakeFile(
+        "k2", "b.pdf", f"![](imgs/{IMG[1]}.jpg)", {"file_hash": SHA2}
+    )
+    KNOWLEDGE["kb"] = ["k1", "k2"]
+    STORE[(SHA1, "foil")] = {f"imgs/{IMG[1]}.jpg"}
+    STORE[(SHA2, "foil")] = {f"imgs/{IMG[1]}.jpg"}
+    res, _ = call(model=kb_model("kb"), image_ids=[f"imgs/{IMG[1]}.jpg"], file_id="k2")
+    assert res["status"] == "ok" and res["found"][0]["document"] == "b.pdf"
+    assert [r["source_sha256"] for r in REQUESTS] == [SHA2]
+    assert "knowledge_files" not in CALLS  # no search
+    assert "has_access_to_file" not in CALLS  # in a knowledge base of the conversation
+
+
+def test_file_id_outside_conversation_needs_read_access():
+    add_file("x1", "other.pdf", "", meta={"file_hash": SHA1}, user_id="someone")
+    STORE[(SHA1, "foil")] = {f"imgs/{IMG[1]}.jpg"}
+    res, _ = call(image_ids=[f"{IMG[1]}.jpg"], file_id="x1")
+    assert res["unresolved"] == [IMG[1]] and REQUESTS == []
+    READABLE.add(("u1", "x1"))  # shared with the user (open-webui's access rules)
+    res, _ = call(image_ids=[f"{IMG[1]}.jpg"], file_id="x1")
+    assert res["status"] == "ok"
+
+
+def test_file_id_access_checked_once():
+    add_file("x1", "other.pdf", "", meta={"file_hash": SHA1}, user_id="someone")
+    READABLE.add(("u1", "x1"))
+    STORE[(SHA1, "foil")] = {f"imgs/{IMG[1]}.jpg", f"imgs/{IMG[2]}.jpg"}
+    res, _ = call(image_ids=[f"{IMG[1]}.jpg", f"{IMG[2]}.jpg"], file_id="x1")
+    assert res["status"] == "ok" and len(REQUESTS) == 1
+    assert CALLS["has_access_to_file"] == 1 and CALLS["get_file_by_id"] == 1
+
+
+def test_wrong_file_id_falls_back_to_search():
+    named = add_file("f2", "b.pdf", "no image here", meta={"file_hash": SHA2})
+    f1 = add_file("f1", "a.pdf", f"![](imgs/{IMG[1]}.jpg)", meta={"file_hash": SHA1})
+    STORE[(SHA1, "foil")] = {f"imgs/{IMG[1]}.jpg"}
+    res, _ = call([named, f1], image_ids=[f"{IMG[1]}.jpg"], file_id="f2")
+    assert res["status"] == "ok" and res["found"][0]["document"] == "a.pdf"
+    # the named file first (engine unknown: every valve engine), then the search's hit
+    assert [(r["source_sha256"], r["engine"]) for r in REQUESTS] == [
+        (SHA2, "foil"),
+        (SHA2, "docling"),
+        (SHA1, "foil"),
+    ]
+
+
+def test_unknown_file_id_falls_back_to_search():
+    f = add_file("f1", "a.pdf", header(SHA1, "foil") + f"![](imgs/{IMG[1]}.jpg)")
+    STORE[(SHA1, "foil")] = {f"imgs/{IMG[1]}.jpg"}
+    res, _ = call([f], image_ids=[IMG[1]], file_id="does-not-exist")
+    assert res["status"] == "ok"
+
+
+# ------------------------------------------------------------------------------------------------
+# Search: conversation first (attached files, file ids seen in the messages), knowledge last
+# ------------------------------------------------------------------------------------------------
+
+M1 = "11111111-2222-3333-4444-555555555555"
+
+
+def tool_messages(file_id, text):
+    return [
+        {"role": "user", "content": "question"},
+        {
+            "role": "assistant",
+            "tool_calls": [{"function": {"name": "view_file", "arguments": "{}"}}],
+        },
+        {"role": "tool", "content": json.dumps({"id": file_id, "content": text})},
+        {"role": "user", "content": "show me the picture"},
+    ]
+
+
+def test_file_seen_in_messages_before_knowledge():
+    add_file(M1, "seen.pdf", f"![](imgs/{IMG[1]}.jpg)", meta={"file_hash": SHA1})
+    FILES["k1"] = FakeFile(
+        "k1", "kb.pdf", f"![](imgs/{IMG[1]}.jpg)", {"file_hash": SHA2}
+    )
+    KNOWLEDGE["kb"] = ["k1"]
+    STORE[(SHA1, "foil")] = {f"imgs/{IMG[1]}.jpg"}
+    STORE[(SHA2, "foil")] = {f"imgs/{IMG[1]}.jpg"}
+    res, _ = call(
+        model=kb_model("kb"),
+        image_ids=[f"{IMG[1]}.jpg"],
+        messages=tool_messages(M1, f"... ![](imgs/{IMG[1]}.jpg) ..."),
+    )
+    assert res["status"] == "ok" and res["found"][0]["document"] == "seen.pdf"
+    assert "knowledge_files" not in CALLS  # knowledge bases never scanned
+
+
+def test_file_seen_in_messages_not_readable_is_skipped():
+    add_file(
+        M1, "seen.pdf", f"![](imgs/{IMG[1]}.jpg)", {"file_hash": SHA1}, user_id="other"
+    )
+    FILES["k1"] = FakeFile(
+        "k1", "kb.pdf", f"![](imgs/{IMG[1]}.jpg)", {"file_hash": SHA2}
+    )
+    KNOWLEDGE["kb"] = ["k1"]
+    STORE[(SHA1, "foil")] = {f"imgs/{IMG[1]}.jpg"}
+    STORE[(SHA2, "foil")] = {f"imgs/{IMG[1]}.jpg"}
+    res, _ = call(
+        model=kb_model("kb"),
+        image_ids=[f"{IMG[1]}.jpg"],
+        messages=tool_messages(M1, f"![](imgs/{IMG[1]}.jpg)"),
+    )
+    assert res["status"] == "ok" and res["found"][0]["document"] == "kb.pdf"
+    assert [r["source_sha256"] for r in REQUESTS] == [SHA2]
+
+
+def test_one_hit_is_enough():
+    for i in range(1, 5):
+        FILES[f"k{i}"] = FakeFile(
+            f"k{i}", f"{i}.pdf", f"![](imgs/{IMG[1]}.jpg)", {"file_hash": f"{i}" * 64}
+        )
+    KNOWLEDGE["kb"] = [f"k{i}" for i in range(1, 5)]
+    STORE[(SHA1, "foil")] = {f"imgs/{IMG[1]}.jpg"}
+    res, _ = call(model=kb_model("kb"), image_ids=[f"{IMG[1]}.jpg"])
+    assert res["status"] == "ok" and len(REQUESTS) == 1
