@@ -82,6 +82,26 @@ def run(test: Callable[[Redis], Awaitable[None]]) -> None:
     asyncio.run(main())
 
 
+def run_ttl_sensitive(
+    test: Callable[[Redis], Awaitable[None]], margin_s: float
+) -> None:
+    """run(), for a test whose lock must outlive TTLs renewed with `margin_s` to spare.
+
+    Redis (and Valkey) expire keys on the wall clock, which a VM may step forward at once (WSL2
+    resyncing with the host: +1.8 s seen): a TTL then runs out early, through no fault of the
+    lock. A failure that comes with a step larger than the margin is skipped, not failed."""
+    wall, mono = time.time(), time.monotonic()
+    try:
+        run(test)
+    except AssertionError:
+        step = (time.time() - wall) - (time.monotonic() - mono)
+        if abs(step) >= margin_s:
+            pytest.skip(
+                f"wall clock stepped {step:+.1f} s: Redis expired the TTL early"
+            )
+        raise
+
+
 def lock_name() -> str:
     return f"lock:processing:test-{uuid.uuid4().hex}:foil"
 
@@ -92,6 +112,19 @@ async def wait_until(predicate: Callable[[], Awaitable[bool]], timeout: float = 
         if time.monotonic() > deadline:
             raise AssertionError("condition not reached")
         await asyncio.sleep(0.02)
+
+
+async def wait_held_then_waiting(client: Redis, name: str, waiters: int | None = None):
+    """Wait until `name` is held (or, with `waiters`, until that many requests wait for it):
+    the order of concurrent requests is waited for, never assumed after a fixed sleep (a slow
+    first Redis round trip would let the second request take the lock first)."""
+
+    async def reached() -> bool:
+        if waiters is None:
+            return bool(await client.exists(name))
+        return await client.zcard(waiters_key(name)) == waiters
+
+    await wait_until(reached)
 
 
 # ---------------------------------------------------------------------------
@@ -136,24 +169,26 @@ class TestProcessingLock:
         assert (max_inside, done) == (1, 20)
 
     def test_ttl_renewed_while_held(self, monkeypatch):
-        """A 2 s TTL held for 4 s: renewed, never taken by another meanwhile, released at the end."""
-        monkeypatch.setattr(locking.settings, "redis_lock_timeout", 2)
+        """A 5 s TTL (renewed every 1.7 s) held for 6 s: renewed, never taken by another
+        meanwhile, released at the end."""
+        monkeypatch.setattr(locking.settings, "redis_lock_timeout", 5)
         name = lock_name()
 
         async def test(client: Redis):
             async with processing_lock(name, asyncio.Event()):
-                for _ in range(8):
+                for _ in range(12):
                     await asyncio.sleep(0.5)
                     assert await client.pttl(name) > 0
-                    intruder = client.lock(name, timeout=2)
+                    intruder = client.lock(name, timeout=5)
                     assert not await intruder.acquire(blocking=False)
             assert await client.exists(name) == 0
 
-        run(test)
+        run_ttl_sensitive(test, margin_s=3.3)
 
     def test_renewal_survives_a_redis_hiccup(self, monkeypatch):
-        """The first two renewals fail (connection error): retried, the lock is kept."""
-        monkeypatch.setattr(locking.settings, "redis_lock_timeout", 2)
+        """The first two renewals fail (connection error): retried 0.2 s later, the lock is
+        kept (5 s TTL: renewed after 1.7 + 0.2 + 0.2 s)."""
+        monkeypatch.setattr(locking.settings, "redis_lock_timeout", 5)
         name = lock_name()
         failures = 0
         real_extend = locking.Lock.extend
@@ -169,11 +204,11 @@ class TestProcessingLock:
 
         async def test(client: Redis):
             async with processing_lock(name, asyncio.Event()):
-                await asyncio.sleep(3.5)  # beyond the 2 s TTL
+                await asyncio.sleep(6)  # beyond the 5 s TTL
                 assert await client.pttl(name) > 0
             assert await client.exists(name) == 0
 
-        run(test)
+        run_ttl_sensitive(test, margin_s=2.9)
         assert failures == 2
 
     def test_blocking_timeout_raises_lock_error(self, monkeypatch):
@@ -213,7 +248,7 @@ class TestWaiters:
                     assert await count_waiters(name) == 0
 
             owner_task = asyncio.create_task(owner())
-            await asyncio.sleep(0.05)
+            await wait_held_then_waiting(client, name)
             waiter_task = asyncio.create_task(waiter())
             await wait_until(lambda: _count_is(name, 1))
             release.set()
@@ -489,11 +524,12 @@ class TestResolveDocument:
         file_hash = f"test-{uuid.uuid4().hex}"
 
         async def test(client: Redis):
+            name = services.get_lock_name(file_hash, "foil")
             gone = asyncio.Event()
             owner = asyncio.create_task(_resolve(file_hash, gone))
-            await asyncio.sleep(0.1)
+            await wait_held_then_waiting(client, name)
             waiter = asyncio.create_task(_resolve(file_hash))
-            await asyncio.sleep(0.1)
+            await wait_held_then_waiting(client, name, waiters=1)
             gone.set()
             (_, owner_cached), (doc, waiter_cached) = await asyncio.gather(
                 owner, waiter
@@ -528,11 +564,12 @@ class TestResolveDocument:
         file_hash = f"test-{uuid.uuid4().hex}"
 
         async def test(client: Redis):
+            name = services.get_lock_name(file_hash, "foil")
             owner = asyncio.create_task(_resolve(file_hash))
-            await asyncio.sleep(0.1)
+            await wait_held_then_waiting(client, name)
             gone = asyncio.Event()
             waiter = asyncio.create_task(_resolve(file_hash, gone))
-            await asyncio.sleep(0.1)
+            await wait_held_then_waiting(client, name, waiters=1)
             gone.set()
             with pytest.raises(ClientDisconnected):
                 await waiter
