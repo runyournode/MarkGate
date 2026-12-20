@@ -2,7 +2,7 @@
 # main stack of compose.yaml, with its own containers, network and Valkey.
 #
 #   docker compose -f docker/compose.dev.yaml up -d
-#   → API http://localhost:8090/docs — WebUI http://localhost:8090/ui/
+#   → API http://localhost:8090/docs — WebUI http://localhost:8090/ui/ — admin http://localhost:8091/docs
 #
 # Backends from mounts_config_dev/ (backend_config.toml: no docling),
 # server_config.toml and .env.secret reused from mounts_config/, runtime files (logs, failed
@@ -20,7 +20,8 @@ services:
       - "foil-serve:host-gateway"
       - "xberg-serve:host-gateway"
     ports:
-      - "8090:8080"
+      - "8090:8080"   # API
+      - "8091:8081"   # /admin/* (admin_listen_port of the shared server_config.toml)
     volumes:
       # Config
       - ./mounts_config_dev/markgate/config/backend_config.toml:/app/config/backend_config.toml:Z,ro

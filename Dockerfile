@@ -35,18 +35,18 @@ RUN apt update -y \
 COPY --from=builder --chown=app:app /app/.venv /app/.venv
 COPY --chown=app:app src/markgate/ /app/
 
-# Add uvicorn in path
+# The venv's python first in path
 ENV PATH="/app/.venv/bin:${PATH}"
 
 # Running the app as non root
 USER app
 WORKDIR /app
 
-ENTRYPOINT ["uvicorn", "main:app", "--host", "0.0.0.0"]
-CMD ["--port", "8080"]
+# Listening addresses come from server_config.toml (listen_host / listen_port, and
+# admin_listen_host / admin_listen_port for /admin/*) or the matching environment variables:
+# serve.py takes no arguments.
+ENTRYPOINT ["python", "serve.py"]
+EXPOSE 8080 8081
 
-ENV APP_PORT=8080
 HEALTHCHECK --interval=120s --timeout=15s --start-period=60s \
-  CMD python3 -c "import urllib.request, os; \
-      port = os.getenv('APP_PORT', '8080'); \
-      urllib.request.urlopen(f'http://localhost:{port}/health', timeout=15)" || exit 1
+  CMD python healthcheck.py || exit 1

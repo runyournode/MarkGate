@@ -1,9 +1,10 @@
 import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Self
 
 from dotenv import load_dotenv
+from pydantic import Field, model_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -28,6 +29,17 @@ class Settings(BaseSettings):
       3. server_config.toml  (default: src/markgate/config/server_config.toml)
       4. Field defaults
     """
+
+    # Listeners (serve.py, the image's entry point)
+    listen_host: str = "0.0.0.0"
+    """Address of the API listener: every route, but /admin/* when admin_listen_port is set."""
+    listen_port: int = Field(default=8080, ge=1, le=65535)
+    admin_listen_host: str = "0.0.0.0"
+    """Address of the admin listener (when admin_listen_port is set)."""
+    admin_listen_port: int = Field(default=0, ge=0, le=65535)
+    """Serve /admin/* on a listener of its own, on this port, and nowhere else. 0 = on the API
+    listener, with the other routes. Needs `python serve.py`: `uvicorn main:app` listens on a
+    single address (it refuses to start when this is set)."""
 
     # Logging
     log_level: str = "INFO"
@@ -163,6 +175,15 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    @model_validator(mode="after")
+    def _distinct_ports(self) -> Self:
+        if self.admin_listen_port and self.admin_listen_port == self.listen_port:
+            raise ValueError(
+                "admin_listen_port must differ from listen_port: requests are told apart by "
+                "the port they arrive on (listeners.py)"
+            )
+        return self
 
     @classmethod
     def settings_customise_sources(

@@ -236,7 +236,7 @@ static alias — auto-selection never causes duplicate upstream processing.
 |---|---|
 | `GET /health` | Liveness — always 200 if the app is up |
 | `GET /health/dependencies` | Redis, S3, and upstream backend status: 200 all healthy; 207 degraded but serving (S3 unreachable: cache bypassed; or Redis unreachable: cached documents served, new processings refused); 503 Redis unreachable with no S3 cache |
-| `/admin/retention/*` | Retention sync / purge / rebuild / stats — see [Cache retention](#cache-retention) |
+| `/admin/retention/*` | Retention sync / purge / rebuild / runs / stats — see [Cache retention](#cache-retention); on the admin listener when `admin_listen_port` is set (which has its own `GET /health`) |
 
 ### WebUI
 
@@ -257,6 +257,12 @@ See [`src/markgate/webui/README.md`](src/markgate/webui/README.md) for details.
 docker compose -f docker/compose.yaml up
 ```
 
+The API is published on port **8080** and `/admin/*` on port **8081** (`admin_listen_port`, see
+[Listeners](#configuration-reference)): one process serves both (`python serve.py`, the image's
+entry point). The compose file publishes 8081 on every host interface — restrict it to one with
+`"<host IP>:8081:8081"`; it is plain HTTP, so keep it on a trusted network (VPN, admin LAN) or put
+a TLS reverse proxy in front.
+
 Upstream backends run in their own stacks and are reached through the host (`extra_hosts`):
 foil-serve, xberg, and docling-serve — the latter from the docling-serve-plus air-gap deployment
 (`deploiement-airgap/`, port 5001), used by the `docling-standard` and `docling-vlm` backends.
@@ -274,6 +280,20 @@ Configuration lives in `docker/mounts_config/markgate/config/`:
 **Infrastructure settings** (`server_config.toml` or environment variables):
 
 All keys are case-insensitive. Environment variables take precedence over the TOML file.
+
+**Listeners** (read by `serve.py`, the image's entry point — it takes no arguments):
+
+| Variable / key      | Default   | Description                                                   |
+|---------------------|-----------|---------------------------------------------------------------|
+| `listen_host` / `listen_port` | `0.0.0.0` / `8080` | API listener: every route, but `/admin/*` when `admin_listen_port` is set |
+| `admin_listen_host` | `0.0.0.0` | Admin listener address                                        |
+| `admin_listen_port` | `0`       | Serve `/admin/*` on a listener of its own, on this port, and nowhere else (own `/docs` and `/health`). `0` = on the API listener |
+
+Both listeners belong to one uvicorn server, in one process: one lifespan, one graceful shutdown.
+Requests are told apart by the port they arrive on — in a container, the container's port (8081
+even when published as `9443:8081`): which host interfaces reach it is set by the port publishing.
+`uvicorn main:app` listens on a single address: fine while `admin_listen_port = 0` (e.g. with
+`--reload`), refused at startup otherwise.
 
 **S3 cache** (any S3-compatible storage, tested with [Garage](https://garagehq.deuxfleurs.fr/)):
 
@@ -522,7 +542,10 @@ converge on one cache entry.
 
 | Module                   | Role                                                                                                  |
 |--------------------------|-------------------------------------------------------------------------------------------------------|
-| `main.py`                | FastAPI app, route handlers, lifespan wiring                                                          |
+| `main.py`                | Builds the FastAPI apps (API, and admin when it has its own listener), lifespan wiring               |
+| `serve.py`               | Entry point (`python serve.py`): binds the listeners, runs one uvicorn server for them               |
+| `listeners.py`           | `ByPort` (request → app of the port it arrived on), socket binding                                    |
+| `healthcheck.py`         | Container healthcheck: `GET /health` on the API listener                                              |
 | `config/settings.py`     | `Settings` (pydantic-settings) — infrastructure env vars (S3, Redis, logging, paths)                 |
 | `config/loader.py`       | Builds the dynamic `Version` enum, `VERSION_CONFIGS`, and resolves/validates route aliases (`ALIAS_ROUTES`) from `backend_config.toml` at startup |
 | `contracts.py`           | `ProcessingConfig` base class (`extra="forbid"`, `with_overrides()`, `cache_key()` extension points), `resolve_env_placeholders()` — shared between `config/` and `backends/` |
@@ -614,8 +637,12 @@ Requires Python 3.14 and `uv`.
 ```bash
 uv venv && uv sync          # install all dependencies including dev
 
-# Run locally (requires config/backend_config.toml and config/server_config.toml or .env_secret)
-uv run uvicorn markgate.main:app --host 0.0.0.0 --port 8080 --reload
+# Run locally, from src/markgate/ (requires config/backend_config.toml, config/server_config.toml
+# and config/.env.secret there)
+cd src/markgate
+uv run uvicorn main:app --host 0.0.0.0 --port 8080 --reload   # admin_listen_port = 0
+uv run python serve.py                                         # as in the image: both listeners
+cd ../..
 
 # Lint / format / type check
 uv run ruff check src/

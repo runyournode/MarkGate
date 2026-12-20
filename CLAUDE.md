@@ -24,8 +24,10 @@ uv run ty check src/            # Type check
 
 ### Running Locally
 ```bash
-# Requires .env or .env_secret with all required vars (see docker/.env.example)
-uv run uvicorn markgate.main:app --host 0.0.0.0 --port 8080 --reload
+# From src/markgate/, with config/backend_config.toml, config/server_config.toml, config/.env.secret
+cd src/markgate
+uv run uvicorn main:app --host 0.0.0.0 --port 8080 --reload   # only while admin_listen_port = 0
+uv run python serve.py   # the image's entry point: API + admin listener (admin_listen_port)
 ```
 
 ### Docker

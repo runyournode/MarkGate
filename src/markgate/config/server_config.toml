@@ -7,6 +7,15 @@
 # All keys are case-insensitive.
 
 # ---------------------------------------------------------------------------
+# Listeners (serve.py, the image's entry point)
+# ---------------------------------------------------------------------------
+listen_host = "0.0.0.0"     # API: every route, but /admin/* when admin_listen_port is set
+listen_port = 8080
+admin_listen_host = "0.0.0.0"
+admin_listen_port = 0       # /admin/* on its own listener, and nowhere else; 0 = on the API listener (needed by `uvicorn main:app`)
+# admin_listen_port = 8081   # with `python serve.py` (no --reload)
+
+# ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
 log_level = "INFO"
