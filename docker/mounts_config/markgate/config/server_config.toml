@@ -67,7 +67,12 @@ retention_max_deletions_per_run = 10000   # circuit breaker: processings + image
 retention_max_purge_fraction = 0.5    # circuit breaker: no purge when more than this share of the index would go (clock jump, wrong setting)
 retention_max_clock_skew_s = 300      # no purge when the Redis and S3 clocks differ by more than this
 retention_concurrency = 8             # processings / image folders purged in parallel
-# CLIENT_API_KEY_ADMIN (bearer token for /admin/*: retention sync / purge / rebuild / stats) goes in .env_secret, not here
+
+# ---------------------------------------------------------------------------
+# Admin routes (/admin/*)
+# ---------------------------------------------------------------------------
+admin_routes_enabled = true           # false = /admin/* doesn't exist (the daily job and the CLI `python -m retention` still work)
+# CLIENT_API_KEY_ADMIN (bearer token for /admin/*: retention sync / purge / rebuild / runs / stats) goes in .env_secret, not here
 
 # ---------------------------------------------------------------------------
 # Failed Request Archiving

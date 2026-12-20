@@ -212,6 +212,34 @@ async def get_run(run_id: str) -> dict | None:
     return None if row is None else json.loads(row[0])
 
 
+async def list_runs(limit: int = 20) -> list[dict] | None:
+    """The latest runs, newest first, summed up (id, dates, purge / dry run, how the index was
+    loaded, how many errors / warnings), or None if there is no index yet."""
+    index = await read_index()
+    if index is None:
+        return None
+    try:
+        rows = index.conn.execute(
+            "SELECT report FROM runs ORDER BY started_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+    finally:
+        index.close()
+    return [_run_summary(json.loads(row[0])) for row in rows]
+
+
+def _run_summary(report: dict) -> dict:
+    return {
+        "id": report["id"],
+        "started_at": report["started_at"],
+        "finished_at": report.get("finished_at"),
+        "purge": report.get("purge", False),
+        "dry_run": report.get("dry_run", False),
+        "index": report.get("index"),
+        "errors": len(report.get("errors", [])),
+        "warnings": len(report.get("warnings", [])),
+    }
+
+
 async def run_job(
     *,
     purge: bool = False,

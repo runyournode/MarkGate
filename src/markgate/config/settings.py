@@ -107,6 +107,12 @@ class Settings(BaseSettings):
     """No purge when the Redis and S3 clocks differ by more than this."""
     retention_concurrency: int = 8
     """Processings / image folders purged in parallel."""
+
+    # Admin routes
+    admin_routes_enabled: bool = True
+    """Serve /admin/* (retention sync / purge / rebuild / runs / stats). False = the routes don't
+    exist (404, absent from the OpenAPI); the daily job and the CLI (python -m retention) are
+    unaffected."""
     client_api_key_admin: str = ""  # Secret — set in .env_secret
     """Bearer token for /admin/* routes. Empty = they always reject (fail closed)."""
 

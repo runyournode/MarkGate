@@ -337,7 +337,8 @@ A 0-byte upload is rejected (422) before any backend call.
 
 | Variable / key         | Default | Description                                                        |
 |------------------------|---------|--------------------------------------------------------------------|
-| `client_api_key_admin` | —       | Bearer token for `/admin/*` — set in `.env_secret`. Empty = always rejected. |
+| `admin_routes_enabled` | `true`  | Serve `/admin/*`. `false` = the routes don't exist (404, absent from `/docs`); the daily job and the CLI (`python -m retention`) are unaffected |
+| `client_api_key_admin` | —       | Bearer token for `/admin/*` — set in `.env_secret`. Empty = always rejected (warned at startup). |
 
 **Cache retention**: see [Cache retention](#cache-retention) for the `retention_*` keys.
 
@@ -440,12 +441,15 @@ MB, dates in UTC:
 | `POST /admin/retention/sync` | Merge the access buffer (Redis) into the index: statistics up to date; deletes nothing |
 | `POST /admin/retention/purge[?dry_run=true][&force=true][&doc_days=&image_days=&failed_days=]` | Sync, then purge (whatever `retention_enabled` says); `dry_run`: report only (same report: its counts are what would be deleted); `force`: lift the circuit breaker; `*_days`: this purge's retention periods (default: the settings) |
 | `POST /admin/retention/rebuild` | Rebuild the index from a full listing of the cache (history kept), then sync — deletes nothing |
+| `GET /admin/retention/runs[?limit=20]` | The latest runs (daily, admin or CLI), newest first: dates, purge / dry run, error and warning counts |
 | `GET /admin/retention/runs/{run_id}` | A run's report (`{"status": "running"}` meanwhile) |
 | `GET /admin/retention/stats?since=` | Statistics (dates without offset are UTC) |
 
 The three `POST` answer 202 with a `run_id` at once (409 if a run is in progress). Or from the
 container: `python -m retention sync`, `python -m retention purge [--dry-run] [--force] [--doc-days N] [--image-days N] [--failed-days N]`,
-`python -m retention rebuild`, `python -m retention stats [--since DATE]`.
+`python -m retention rebuild`, `python -m retention runs [RUN_ID] [--limit N]`, `python -m retention stats [--since DATE]`
+(the CLI waits for the run and prints its report). With `admin_routes_enabled = false`, the CLI is
+the only way in.
 
 The first run (no index yet) builds the index from the existing cache — deploying the retention
 on a filled cache needs nothing else.

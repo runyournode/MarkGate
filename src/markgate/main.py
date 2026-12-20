@@ -63,7 +63,8 @@ if auto_router := auto_routes.build_router():
     app.include_router(auto_router)
 app.include_router(api.router)
 app.include_router(alias_routes.build_router())
-app.include_router(admin_routes.router)
+if admin_router := admin_routes.build_router():
+    app.include_router(admin_router)
 
 
 if __name__ == "__main__":

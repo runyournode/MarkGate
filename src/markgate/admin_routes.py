@@ -1,7 +1,9 @@
 """Admin routes (Bearer CLIENT_API_KEY_ADMIN, always rejected when unset): sync the Redis access
-buffer into the retention index, purge, rebuild the index, follow a run, read the statistics.
-Sync, purge and rebuild are runs of the same job as the daily one (retention/job.py), under the
-same lock: one at a time, on any instance; each answers 202 with a run id at once."""
+buffer into the retention index, purge, rebuild the index, list and follow runs, read the
+statistics. Sync, purge and rebuild are runs of the same job as the daily one (retention/job.py),
+under the same lock: one at a time, on any instance; each answers 202 with a run id at once.
+Served only when admin_routes_enabled (build_router()); the CLI (python -m retention) does the
+same from the container."""
 
 import logging
 from datetime import UTC, datetime
@@ -20,10 +22,18 @@ from storage import redis_manager, s3_is_active
 
 logger = logging.getLogger("markgate")
 
+
+def _require_s3() -> None:
+    """Every admin route works on the retention index, which lives on S3."""
+    if not s3_is_active():
+        raise HTTPException(status_code=503, detail="S3 cache not available.")
+
+
 router = APIRouter(
     prefix="/admin/retention",
     tags=["Admin"],
-    dependencies=[Depends(verify_api_key_admin)],
+    # in this order: an unauthenticated caller gets a 403, never news of the S3 state
+    dependencies=[Depends(verify_api_key_admin), Depends(_require_s3)],
 )
 
 
@@ -39,8 +49,6 @@ async def _logged(run_id: str, **kwargs: Any) -> None:
 
 
 async def _start(**kwargs: Any) -> dict:
-    if not s3_is_active():
-        raise HTTPException(status_code=503, detail="S3 cache not available.")
     try:
         if await redis_manager.client.exists(job.JOB_LOCK):
             raise HTTPException(
@@ -121,6 +129,18 @@ async def rebuild() -> dict:
     return await _start(purge=False, rebuild_index=True)
 
 
+@router.get("/runs")
+async def list_runs(
+    limit: Annotated[int, Query(ge=1, le=1000, description="How many runs.")] = 20,
+) -> list[dict]:
+    """The latest runs, newest first (daily, admin or CLI): id, dates, purge / dry run, how the
+    index was loaded, how many errors / warnings. A run's report: GET runs/{run_id}."""
+    runs = await job.list_runs(limit)
+    if runs is None:
+        raise HTTPException(status_code=404, detail="No retention index yet.")
+    return display.readable(runs)
+
+
 @router.get("/runs/{run_id}")
 async def get_run(run_id: str) -> dict:
     """A run's report once finished ({"status": "running"} while a run is in progress):
@@ -159,3 +179,17 @@ async def get_stats(
         return stats.compute(index, since.timestamp() if since else None)
     finally:
         index.close()
+
+
+def build_router() -> APIRouter | None:
+    """The /admin/retention/* routes, or None when admin_routes_enabled is false (the routes then
+    don't exist). Warns when they are served without CLIENT_API_KEY_ADMIN: they would refuse
+    everything."""
+    if not settings.admin_routes_enabled:
+        logger.info("ADMIN | /admin/* disabled (admin_routes_enabled = false)")
+        return None
+    if not settings.client_api_key_admin:
+        logger.warning(
+            "ADMIN | /admin/* served but CLIENT_API_KEY_ADMIN is empty: every call is refused (403)"
+        )
+    return router
