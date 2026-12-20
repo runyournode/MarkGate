@@ -33,9 +33,15 @@ backend_type = "foil"
 cache_id = "foil"
 upstream_url = "http://foil-serve:8081/v1/process"
 authorized_api_key = "${CLIENT_API_KEY_FOIL}"
+# [[backends.foil.aliases]]   # route aliases: see the header (name + query_params)
 
 [backends.foil.custom_headers]
 Authorization = "Bearer ${UPSTREAM_FOIL_API_KEY}"
+
+# [backends.foil.query_params]   # none set: the backend's defaults
+# image_description_model_name = ""   # string (default)
+# spreadsheet_mode = "auto"   # "auto" | "pandas" | "ocr" | "both" (default)
+# excel_min_output_ratio =   # float — unset: not sent (the backend's default)
 
 
 # ---------------------------------------------------------------------------
@@ -48,12 +54,15 @@ backend_type = "foil"
 cache_id = "foil-ministral-3-3b"
 upstream_url = "http://foil-serve:8081/v1/process"
 authorized_api_key = "${CLIENT_API_KEY_FOIL_MINISTRAL_3_3B}"
+# [[backends.foil-ministral-3-3b.aliases]]   # route aliases: see the header (name + query_params)
 
 [backends.foil-ministral-3-3b.custom_headers]
 Authorization = "Bearer ${UPSTREAM_FOIL_API_KEY}"
 
 [backends.foil-ministral-3-3b.query_params]
 image_description_model_name = "ministral-3-3b"
+# spreadsheet_mode = "auto"   # "auto" | "pandas" | "ocr" | "both" (default)
+# excel_min_output_ratio =   # float — unset: not sent (the backend's default)
 
 
 # ---------------------------------------------------------------------------
@@ -71,12 +80,16 @@ description = "Foil-serve — spreadsheets forced through PDF+OCR, no image desc
 backend_type = "foil"
 upstream_url = "http://foil-serve:8081/v1/process"
 authorized_api_key = "${CLIENT_API_KEY_FOIL}"
+# cache_id =   # string — unset: none
+# [[backends.foil-spreadsheet-ocr.aliases]]   # route aliases: see the header (name + query_params)
 
 [backends.foil-spreadsheet-ocr.custom_headers]
 Authorization = "Bearer ${UPSTREAM_FOIL_API_KEY}"
 
 [backends.foil-spreadsheet-ocr.query_params]
 spreadsheet_mode = "ocr"
+# image_description_model_name = ""   # string (default)
+# excel_min_output_ratio =   # float — unset: not sent (the backend's default)
 
 
 # BELOW IS UNTESTED - DEV IN PROGRESS
@@ -91,12 +104,15 @@ backend_type = "foil"
 cache_id = "foil-qwen3.5-27b"
 upstream_url = "http://foil-serve:8081/v1/process"
 authorized_api_key = "${CLIENT_API_KEY_FOIL_QWEN_3.5_27B}"
+# [[backends."foil-qwen-3.5-27b".aliases]]   # route aliases: see the header (name + query_params)
 
 [backends."foil-qwen-3.5-27b".custom_headers]
 Authorization = "Bearer ${UPSTREAM_FOIL_API_KEY}"
 
 [backends."foil-qwen-3.5-27b".query_params]
 image_description_model_name = "qwen-3.5-27b"
+# spreadsheet_mode = "auto"   # "auto" | "pandas" | "ocr" | "both" (default)
+# excel_min_output_ratio =   # float — unset: not sent (the backend's default)
 
 
 
@@ -112,6 +128,7 @@ backend_type = "xberg"
 description = "xberg — native /extract endpoint, markdown output"
 upstream_url = "http://xberg-serve:8083/extract"
 authorized_api_key = "${CLIENT_API_KEY_XBERG}"
+# cache_id =   # string — unset: none
 
 # No auth confirmed required by the current dev instance (OpenAPI securitySchemes: null) — omit
 # custom_headers for now. Uncomment if a deployment adds auth:
@@ -128,3 +145,12 @@ disable_ocr = true
 enable_quality_processing = false
 use_layout_for_markdown = false
 include_document_structure = false
+# output_format = "markdown"   # "markdown" | "plain" (default)
+# use_cache =   # true | false — unset: not sent (the backend's default)
+# force_ocr =   # true | false — unset: not sent (the backend's default)
+# ocr =   # true | false — unset: not sent (the backend's default)
+# ocr_strategy =   # string — unset: not sent (the backend's default)
+# escape_markdown =   # true | false — unset: not sent (the backend's default)
+# table_anchors =   # true | false — unset: not sent (the backend's default)
+# result_format =   # string — unset: not sent (the backend's default)
+# extraction_timeout_secs =   # int — unset: not sent (the backend's default)

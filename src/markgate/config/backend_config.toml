@@ -56,6 +56,11 @@ query_params = { spreadsheet_mode = "ocr" }
 name = "spreadsheet_both"
 query_params = { spreadsheet_mode = "both" }
 
+# [backends.foil.query_params]   # none set: the backend's defaults
+# image_description_model_name = ""   # string (default)
+# spreadsheet_mode = "auto"   # "auto" | "pandas" | "ocr" | "both" (default)
+# excel_min_output_ratio =   # float — unset: not sent (the backend's default)
+
 # ---------------------------------------------------------------------------
 # Foil — with Ministral-3B VLM image description
 # ---------------------------------------------------------------------------
@@ -72,6 +77,8 @@ Authorization = "Bearer ${UPSTREAM_FOIL_API_KEY}"
 
 [backends.foil-ministral-3-3b.query_params]
 image_description_model_name = "ministral-3-3b"
+# spreadsheet_mode = "auto"   # "auto" | "pandas" | "ocr" | "both" (default)
+# excel_min_output_ratio =   # float — unset: not sent (the backend's default)
 
 
 # Aliases with set query param
@@ -99,12 +106,15 @@ backend_type = "foil"
 cache_id = "foil-qwen3.5-27b"
 upstream_url = "http://localhost:8081/v1/process"
 authorized_api_key = "${CLIENT_API_KEY_FOIL_QWEN_3.5_27B}"
+# [[backends."foil-qwen-3.5-27b".aliases]]   # route aliases: see the header (name + query_params)
 
 [backends."foil-qwen-3.5-27b".custom_headers]
 Authorization = "Bearer ${UPSTREAM_FOIL_API_KEY}"
 
 [backends."foil-qwen-3.5-27b".query_params]
 image_description_model_name = "qwen-3.5-27b"
+# spreadsheet_mode = "auto"   # "auto" | "pandas" | "ocr" | "both" (default)
+# excel_min_output_ratio =   # float — unset: not sent (the backend's default)
 
 
 
@@ -119,6 +129,7 @@ backend_type = "xberg"
 description = "xberg — native /extract endpoint, markdown output"
 upstream_url = "http://localhost:8083/extract"
 authorized_api_key = "${CLIENT_API_KEY_XBERG}"
+# cache_id =   # string — unset: none
 
 # No auth confirmed required by the current dev instance (OpenAPI securitySchemes: null) — omit
 # custom_headers for now. Uncomment if a deployment adds auth:
@@ -135,6 +146,15 @@ disable_ocr = true
 enable_quality_processing = false
 use_layout_for_markdown = false
 include_document_structure = false
+# output_format = "markdown"   # "markdown" | "plain" (default)
+# use_cache =   # true | false — unset: not sent (the backend's default)
+# force_ocr =   # true | false — unset: not sent (the backend's default)
+# ocr =   # true | false — unset: not sent (the backend's default)
+# ocr_strategy =   # string — unset: not sent (the backend's default)
+# escape_markdown =   # true | false — unset: not sent (the backend's default)
+# table_anchors =   # true | false — unset: not sent (the backend's default)
+# result_format =   # string — unset: not sent (the backend's default)
+# extraction_timeout_secs =   # int — unset: not sent (the backend's default)
 
 
 
@@ -157,6 +177,7 @@ upstream_url = "http://docling-serve:5001"
 authorized_api_key = "${CLIENT_API_KEY_DOCLING_STANDARD}"
 poll_interval_s = 0.5
 max_wait_s = 3600
+# cache_id =   # string — unset: none
 
 # Only if api_key is set in the deployment's docling-serve.yaml:
 # [backends.docling-standard.custom_headers]
@@ -180,6 +201,15 @@ code_formula_preset = "codeformulav2_remote"
 do_picture_description = true
 picture_description_preset = "description"
 picture_description_area_threshold = 0.01
+# images_scale =   # float — unset: not sent (the backend's default)
+# from_formats =   # [string, ...] — unset: not sent (the backend's default)
+# pdf_backend =   # "docling_parse" | "pypdfium2" — unset: not sent (the backend's default)
+# do_code_enrichment =   # true | false — unset: not sent (the backend's default)
+# vlm_pipeline_preset =   # string — unset: not sent (the backend's default)
+# do_picture_classification =   # true | false — unset: not sent (the backend's default)
+# picture_classification_preset =   # string — unset: not sent (the backend's default)
+# abort_on_error =   # true | false — unset: not sent (the backend's default)
+# md_page_break_placeholder =   # string — unset: not sent (the backend's default)
 
 
 [backends.docling-vlm]
@@ -189,6 +219,7 @@ upstream_url = "http://docling-serve:5001"
 authorized_api_key = "${CLIENT_API_KEY_DOCLING_VLM}"
 poll_interval_s = 0.5
 max_wait_s = 3600
+# cache_id =   # string — unset: none
 
 # Only if api_key is set in the deployment's docling-serve.yaml:
 # [backends.docling-vlm.custom_headers]
@@ -206,3 +237,19 @@ vlm_pipeline_preset = "dots_mocr"
 do_picture_description = true
 picture_description_preset = "description"
 picture_description_area_threshold = 0.01
+# images_scale =   # float — unset: not sent (the backend's default)
+# from_formats =   # [string, ...] — unset: not sent (the backend's default)
+# pdf_backend =   # "docling_parse" | "pypdfium2" — unset: not sent (the backend's default)
+# layout_preset =   # string — unset: not sent (the backend's default)
+# do_ocr =   # true | false — unset: not sent (the backend's default)
+# force_ocr =   # true | false — unset: not sent (the backend's default)
+# ocr_preset =   # string — unset: not sent (the backend's default)
+# do_table_structure =   # true | false — unset: not sent (the backend's default)
+# table_structure_preset =   # string — unset: not sent (the backend's default)
+# do_formula_enrichment =   # true | false — unset: not sent (the backend's default)
+# do_code_enrichment =   # true | false — unset: not sent (the backend's default)
+# code_formula_preset =   # string — unset: not sent (the backend's default)
+# do_picture_classification =   # true | false — unset: not sent (the backend's default)
+# picture_classification_preset =   # string — unset: not sent (the backend's default)
+# abort_on_error =   # true | false — unset: not sent (the backend's default)
+# md_page_break_placeholder =   # string — unset: not sent (the backend's default)

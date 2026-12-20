@@ -1,10 +1,11 @@
 # server_config.toml — MarkGate infrastructure settings
 #
-# Non-secret infrastructure settings for MarkGate.
-# Secrets (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, API keys) go in .env_secret.
+# Non-secret infrastructure settings. Secrets (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY,
+# CLIENT_API_KEY_*, UPSTREAM_*_API_KEY) go in .env.secret.
 #
-# Priority: environment variables > .env_secret > this file > field defaults.
-# All keys are case-insensitive.
+# Every setting is listed, with the value in force: none is mandatory (a key left out takes the
+# default of config/settings.py), but this file is meant to be read as the full configuration.
+# Priority: environment variables > .env.secret > this file > defaults. Keys are case-insensitive.
 
 # ---------------------------------------------------------------------------
 # Listeners (serve.py, the image's entry point)
@@ -12,13 +13,13 @@
 listen_host = "0.0.0.0"     # API: every route, but /admin/* when admin_listen_port is set
 listen_port = 8080
 admin_listen_host = "0.0.0.0"
-admin_listen_port = 8081       # /admin/* on its own listener, and nowhere else; 0 = on the API listener (needed by `uvicorn main:app`)
+admin_listen_port = 8081       # /admin/* on its own listener, and nowhere else (e.g. 8081); 0 = on the API listener, the only way `uvicorn main:app` (--reload) can serve it
 
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
 log_level = "INFO"
-log_file = "/var/log/markgate/markgate.log"
+log_file = "/var/log/markgate/markgate.log"   # its directory must exist
 log_max_bytes = 10485760   # 10 MB
 log_backup_count = 5
 
@@ -29,21 +30,22 @@ verbose_errors = true   # true = forward dependency error details to client (dev
 
 # ---------------------------------------------------------------------------
 # S3 Cache Storage
-# Keys with a standard AWS name keep it (same environment variable as every AWS tool). Unset,
-# botocore resolves them as usual: AWS_* environment variables, ~/.aws files, IAM role.
+# Keys with a standard AWS name keep it (same environment variable as every AWS tool). TOML has
+# no null: comment one out to let botocore resolve it as usual (AWS_* environment variables,
+# ~/.aws files, IAM role) — e.g. aws_endpoint_url_s3 for AWS itself.
 # ---------------------------------------------------------------------------
 s3_cache_enabled = true   # false = disable caching entirely (always call upstream)
 aws_endpoint_url_s3 = "http://garage:3900"
 aws_default_region = "garage"
 s3_bucket = "markgate-cache"
-# AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY go in .env_secret
+# AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY go in .env.secret
 #
 # Compatibility with S3-compatible stores that predate the flexible checksums (2025), e.g.
 # Scality 8.x: MarkGate checks at startup that the store keeps what it writes and accepts its
-# deletes, and refuses to start otherwise, saying which of these to set.
-# aws_request_checksum_calculation = "when_supported"   # when_supported (default) | when_required — when_required: no checksum on uploads, hence no aws-chunked upload over HTTPS (stores that don't support it reject it, or keep the encoding in the object)
-# aws_response_checksum_validation = "when_supported"   # when_supported (default) | when_required — when_required: response checksums checked only where required
-# s3_content_md5 = false                                # true = Content-MD5 on DeleteObjects (the retention purge) and, under when_required, on uploads, like the S3 SDKs before 2025 (stores that want an MD5 there); not for S3 Express directory buckets
+# deletes, and refuses to start otherwise, saying which of these to change.
+aws_request_checksum_calculation = "when_supported"   # botocore's default | when_required: no checksum on uploads, hence no aws-chunked upload over HTTPS (stores that don't support it reject it, or keep the encoding in the object)
+aws_response_checksum_validation = "when_supported"   # botocore's default | when_required: response checksums checked only where required
+s3_content_md5 = false                                # true = Content-MD5 on DeleteObjects (the retention purge) and, under when_required, on uploads, like the S3 SDKs before 2025 (stores that want an MD5 there); not for S3 Express directory buckets
 
 # ---------------------------------------------------------------------------
 # Redis (Distributed Locks)
@@ -89,20 +91,33 @@ retention_concurrency = 8             # processings / image folders purged in pa
 # Admin routes (/admin/*)
 # ---------------------------------------------------------------------------
 admin_routes_enabled = true           # false = /admin/* doesn't exist (the daily job and the CLI `python -m retention` still work)
-# CLIENT_API_KEY_ADMIN (bearer token for /admin/*: retention sync / purge / rebuild / runs / stats) goes in .env_secret, not here
+# CLIENT_API_KEY_ADMIN (bearer token for /admin/*: retention sync / purge / rebuild / runs / stats) goes in .env.secret
 
 # ---------------------------------------------------------------------------
 # Failed Request Archiving
 # ---------------------------------------------------------------------------
 failed_requests_s3_prefix = "failed_requests"
-failed_requests_local_dir = "/tmp/markgate_failed"
+failed_requests_local_dir = "/tmp/markgate_failed"   # local fallback when S3 can't take the archive
 
 # ---------------------------------------------------------------------------
 # WebUI
 # ---------------------------------------------------------------------------
-enable_ui = true   # true = serve the browser UI on /ui
+enable_ui = true   # true = serve the browser UI on /ui (the API is unaffected)
+
+# ---------------------------------------------------------------------------
+# Markdown header
+# ---------------------------------------------------------------------------
+markdown_header = true   # true = prefix returned Markdown that references images with a "<!-- markgate: source_sha256=… extraction_engine=… -->" line (for POST /images clients; never cached)
 
 # ---------------------------------------------------------------------------
 # Config Paths
 # ---------------------------------------------------------------------------
-backend_config_path = "config/backend_config.toml"
+backend_config_path = "config/backend_config.toml"   # relative to the working directory (/app in the image, src/markgate/ for local dev)
+
+# ---------------------------------------------------------------------------
+# Auto backend selection (optional — see README's "Auto backend selection")
+# ---------------------------------------------------------------------------
+auto_route_enabled = false   # true = register /md/auto/process, /auto/process, /auto/process/download
+auto_selector_path = "config/auto_selector_demo.py"   # loaded (fail-fast) only when auto_route_enabled = true — relative to the working directory, like backend_config_path
+max_upload_size_bytes = 104857600   # 100 MB — /auto/* rejects larger uploads with 413 before any selection logic
+# CLIENT_API_KEY_AUTO (bearer token for /auto/*, independent of any backend's own key) goes in .env.secret

@@ -279,7 +279,12 @@ Configuration lives in `docker/mounts_config/markgate/config/`:
 
 **Infrastructure settings** (`server_config.toml` or environment variables):
 
-All keys are case-insensitive. Environment variables take precedence over the TOML file.
+All keys are case-insensitive. Environment variables take precedence over the TOML file. No key is
+mandatory (a key left out takes the default below), but the shipped `server_config.toml` files list
+every one with the value in force — `src/markgate/config/` for local development and
+`docker/mounts_config/` for the containers, alike but for `admin_listen_port`, `verbose_errors` and
+`auto_route_enabled` (`tests/test_config_files.py` keeps them so). TOML has no null: to let botocore
+resolve an `aws_*` key itself (e.g. the endpoint, on AWS), comment it out.
 
 **Listeners** (read by `serve.py`, the image's entry point — it takes no arguments):
 
@@ -392,7 +397,7 @@ A 0-byte upload is rejected (422) before any backend call.
 
 **Backend configuration** (`backend_config.toml`):
 
-Each `[backends.<name>]` section declares one endpoint. API keys are referenced as `${VAR_NAME}` and resolved from `.env_secret` or the environment. The application refuses to start if any referenced variable is missing.
+Each `[backends.<name>]` section declares one endpoint. The shipped files list every key of each backend's type, commented when unset (with its type or values, and what leaving it out means: a query param left out is not sent, the backend applies its own default); `tests/test_config_files.py` keeps them complete. API keys are referenced as `${VAR_NAME}` and resolved from `.env_secret` or the environment. The application refuses to start if any referenced variable is missing.
 
 ```toml
 [backends.foil]
