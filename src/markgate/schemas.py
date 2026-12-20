@@ -36,19 +36,6 @@ class ExternalDocumentRequestHeaders(BaseModel):
         return unquote(self.x_filename)
 
 
-class S3Metadata(BaseModel):
-    """
-    _metadata.json written by older MarkGate versions (no longer written: see retention/tracking.py).
-    Kept to read and purge those objects.
-    """
-
-    version: str
-    created_at: datetime
-    last_hit_at: datetime
-    hit_count: int
-    last_filename_used: str
-
-
 class S3FileAliases(BaseModel):
     """
     File aliases for S3 (_aliases.json)

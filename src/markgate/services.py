@@ -124,8 +124,8 @@ def build_s3_bg_keys(file_hash: str, mime: str) -> tuple[str, str]:
     source_key      : documents/{hash}/source.{ext}   (ext derived from detected MIME type)
     alias_key       : documents/{hash}/_aliases.json
 
-    Cache hit dates and counts are no longer in S3 (_metadata.json of older versions): they are
-    tracked in Redis and flushed daily into the retention index (see retention/).
+    Cache hit dates and counts are not in S3 objects: they are tracked in Redis and flushed
+    daily into the retention index (see retention/).
     """
     ext = mime_to_ext(mime)
     return f"documents/{file_hash}/source{ext}", f"documents/{file_hash}/_aliases.json"

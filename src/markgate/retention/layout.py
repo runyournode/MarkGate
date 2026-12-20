@@ -16,7 +16,7 @@ from backends.docling import DoclingConfig
 from backends.foil import FoilConfig
 
 DOCUMENTS = "documents/"
-OWN_FILES = ("content.md", "metadata.json", "_images_names.txt", "_metadata.json")
+OWN_FILES = ("content.md", "metadata.json", "_images_names.txt")
 """A processing's own files, content.md first: deleting it first ends the cache hits at once,
 so an interrupted purge leaves a miss, never a hit with missing parts."""
 NAMES_FILE = "_images_names.txt"

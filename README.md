@@ -503,7 +503,6 @@ on a filled cache needs nothing else.
 │           ├── 📄 content.md        # Converted Markdown (written last: its presence = cache hit)
 │           ├── 📄 metadata.json     # Backend-provided metadata
 │           ├── 📄 _images_names.txt # Images of this processing, as written in content.md (internal)
-│           ├── 📄 _metadata.json    # Older versions only (hits now go to the retention index)
 │           └── 📂 images/           # Images of backends without content-named images
 ├── 📂 _markgate/probe/             # Startup compatibility check: one object per start, deleted at once
 ├── 📂 _retention/

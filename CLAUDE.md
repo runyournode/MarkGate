@@ -4,9 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What MarkGate Is
 
-MarkGate is a FastAPI proxy gateway between open-webui (ExternalDocumentLoader) and multiple document-to-Markdown backends (Paddle OCR, Marker, Chandra, Docling). It caches results persistently in S3 using content-based SHA256 hashing and prevents duplicate processing with Redis distributed locks.
+MarkGate is a FastAPI proxy gateway between open-webui (ExternalDocumentLoader) and document-to-Markdown backends (foil-serve, docling-serve, xberg; marker and chandra are stubs), declared in `backend_config.toml`. It caches results persistently in S3 using content-based SHA256 hashing and prevents duplicate processing with Redis distributed locks.
 
-Single public endpoint: `PUT /md/{version}/process` — accepts raw file bytes, returns Markdown + metadata.
+Main endpoint: `PUT /md/{backend}/process` — accepts raw file bytes, returns Markdown + metadata (what open-webui calls). Also `PUT /{backend}/process` (+ base64 images), `PUT /{backend}/process/download` (tar.zst), static route aliases, optional `/auto/*` (backend chosen by a selector), `POST /images`, `/health`, `/admin/retention/*` (optionally on a listener of its own), and a WebUI on `/ui`.
 
 ## Commands
 
@@ -39,33 +39,40 @@ docker compose -f docker/compose.yaml up          # Production stack
 ## Architecture
 
 ### Request Flow
-1. Client sends `PUT /md/{version}/process` with file bytes + `Content-Type` + `X-Filename` headers
-2. `verify_api_key()` validates Bearer token against the version's expected key
-3. SHA256 hash computed from file bytes
-4. Redis lock acquired on the hash (prevents concurrent duplicate processing)
-5. S3 checked for cached result at `documents/{hash}/{version}/content.md`
-   - **Cache hit**: return cached Markdown + metadata immediately
-   - **Cache miss**: call upstream backend → store in S3 → return response
-6. Background task uploads source file, filename aliases, and per-version cache metadata to S3
+1. Client sends `PUT /md/{backend}/process` with file bytes + `Content-Type` + `X-Filename` headers
+2. `verify_api_key()` validates the Bearer token against the backend's key (constant-time)
+3. SHA256 hash and MIME type (libmagic) computed from the file bytes; the cache key is the backend's resolved-params signature (`ProcessingConfig.cache_key()`)
+4. S3 checked for `documents/{hash}/{signature}/content.md` — **cache hit**: answered at once, no lock
+5. Otherwise a Redis lock on hash + signature (no concurrent duplicate processing), S3 checked again, then the upstream backend is called and its result stored in S3 (`update_s3_processed()`: images, metadata, then content.md)
+6. Background task uploads the source file and filename aliases (`background_update_s3()`); the access is recorded in a Redis buffer, flushed daily into the retention index (`retention/`)
 
 ### Module Responsibilities
-- **`main.py`**: FastAPI app, single route handler, lifespan wiring
-- **`config.py`**: `Settings` (pydantic-settings, all env vars), `Version` enum (v1.0.0–v4.1.0), `ProcessingConfig` (per-version backend URL + auth + query params)
-- **`schemas.py`**: Pydantic v2 models — `ExternalDocumentRequestHeaders`, `ProcessedDocument` (backend response with images), `ResponseDocument` (client response, no images), `Metadata`
-- **`services.py`**: `compute_hash()`, `call_upstream_backend()` (version-based routing), `update_s3_processed()`, `background_update_s3()`
-- **`utils.py`**: `S3Manager` + `RedisManager` (async client lifecycle), all S3 I/O helpers, `verify_api_key()`, `lifespan` context manager
+- **`serve.py`**: entry point (`python serve.py`) — binds the API listener and, when `admin_listen_port` is set, the admin one, and runs one uvicorn server for both
+- **`listeners.py`**: `ByPort` (each request to the app of the port it arrived on), socket binding
+- **`main.py`**: builds the FastAPI apps (`build_apps()`: API app, admin app when it has its own listener), lifespan wiring
+- **`api.py`** / **`alias_routes.py`** / **`auto_routes.py`** / **`admin_routes.py`**: routes (static, generated from aliases, optional `/auto/*`, `/admin/retention/*`); **`responders.py`**: the shared run + response shaping
+- **`config/settings.py`**: `Settings` (pydantic-settings: environment > `.env.secret` > `server_config.toml`); **`config/loader.py`**: the dynamic `Version` enum and `VERSION_CONFIGS` built from `backend_config.toml`
+- **`backends/`**: one module per engine (`ProcessingConfig` subclass + handler), registered in `backends/__init__.py`
+- **`services.py`**: hashing, cache resolution, upstream call, S3 writes, failed-request archiving
+- **`storage.py`**: `S3Manager` + `RedisManager` lifecycle (`lifespan`), S3 I/O helpers, optional Content-MD5, startup S3 compatibility check
+- **`locking.py`**: Redis processing lock, registry of waiting requests, client-disconnect handling
+- **`retention/`**: access tracking, SQLite index on S3, daily job, purge, stats, CLI (`python -m retention`)
+- **`security.py`**: Bearer key checks; **`schemas.py`**: Pydantic v2 models; **`webui/`**: optional browser UI
 
 ### S3 Layout
 ```
 documents/{sha256_hash}/
   source.{ext}           # Original file
   _aliases.json          # Known filenames for this content
-  {version}/
-    content.md           # Converted Markdown
+  foil/imgs/             # Content-named images, shared by every foil processing
+  {signature}/           # e.g. foil or foil/k=v,...
+    content.md           # Converted Markdown (written last: its presence = cache hit)
     metadata.json        # Backend-provided metadata
-    _metadata.json       # Older versions only (hits now go to the retention index)
-    images/              # Extracted images (jpg/png)
-_retention/index.sqlite  # Retention index (SQLite), written daily by one instance
+    _images_names.txt    # Images of this processing (internal)
+    images/              # Images of backends without content-named images
+_markgate/probe/         # Startup compatibility check (deleted at once)
+_retention/index.sqlite  # Retention index (SQLite), written daily by one instance; backup/ the two latest
+failed_requests/         # Archives of failed processings
 ```
 
 ### Key Design Constraints (from AGENTS.md)
@@ -76,11 +83,13 @@ _retention/index.sqlite  # Retention index (SQLite), written daily by one instan
 
 ## Configuration
 
-All config is environment-driven via `.env` and `.env_secret` (both loaded by pydantic-settings). See `docker/.env.example` for the full variable list. Key groups:
-- `CLIENT_API_KEY_V{version}` — per-version API keys for clients
-- `AWS_*` / `aws_*` — S3 endpoint, credentials, region and checksum modes, under their standard AWS names (unset: botocore's own resolution); `S3_*` / `s3_*` — MarkGate's own S3 settings (bucket, `s3_content_md5`…). Tested with Garage
+Infrastructure settings come from the environment, `.env.secret` and `server_config.toml` (in that order of precedence, loaded by pydantic-settings; see the commented `server_config.toml` and `.env.secret.example` in `src/markgate/config/` and `docker/mounts_config/markgate/config/`). Backends are declared in `backend_config.toml`, which references secrets as `${VAR}`. Key groups:
+- `listen_*` / `admin_listen_*` — listener addresses (read by `serve.py`)
+- `CLIENT_API_KEY_*` — client Bearer tokens: per backend (through `backend_config.toml`), `_AUTO`, `_IMAGES`, `_ADMIN`
+- `AWS_*` / `aws_*` — S3 endpoint, credentials, region and checksum modes, under their standard AWS names (unset: botocore's own resolution); `s3_*` — MarkGate's own S3 settings (bucket, `s3_content_md5`…). Tested with Garage
 - `REDIS_*` — Redis/Valkey connection and lock timeouts
-- `UPSTREAM_V{version}_URL` / `UPSTREAM_V{version}_API_KEY` — backend routing
+- `retention_*` — cache retention; `admin_routes_enabled`, `enable_ui`, `auto_route_enabled` — optional features
+- `UPSTREAM_*_API_KEY` — backend credentials, referenced from `backend_config.toml`
 
 ## Python Version
 
