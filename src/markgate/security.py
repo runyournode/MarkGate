@@ -1,6 +1,7 @@
 import logging
+import secrets
 from enum import Enum
-from typing import Callable, Coroutine
+from typing import Callable, Coroutine, TypeGuard
 
 from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -13,6 +14,18 @@ logger = logging.getLogger("markgate")
 _bearer = HTTPBearer(auto_error=False)
 
 
+def _matches(api_key: str | None, expected_key: str) -> TypeGuard[str]:
+    """Whether the client's key is the expected one, compared in constant time
+    (secrets.compare_digest): the time taken tells nothing about how much of a guess was right.
+    Compared as bytes, as compare_digest refuses str holding non-ASCII characters, which a client
+    can send (headers are decoded as latin-1): that would be a 500 instead of a 403. An empty
+    expected key matches nothing (fail closed). A TypeGuard: True also tells the type checker that
+    the key is a str."""
+    if not api_key or not expected_key:
+        return False
+    return secrets.compare_digest(api_key.encode(), expected_key.encode())
+
+
 def _check_bearer(version: Enum, auth: HTTPAuthorizationCredentials | None) -> str:
     """Check that the client's Bearer token matches the expected key for this version.
 
@@ -22,7 +35,7 @@ def _check_bearer(version: Enum, auth: HTTPAuthorizationCredentials | None) -> s
     """
     api_key = auth.credentials if auth else None
     expected_key = VERSION_CONFIGS[version].authorized_api_key
-    if not api_key or api_key != expected_key:
+    if not _matches(api_key, expected_key):
         masked_key = (api_key[:4] + "***") if api_key else "None"
         logger.warning(
             f"AUTH | Unauthorized access for {version.value} | Key: {masked_key}"
@@ -65,7 +78,7 @@ def _check_dedicated_bearer(
     """Check the client's Bearer token against a key that isn't tied to a Version. Fails closed
     (always rejects) when `expected_key` is unset."""
     api_key = auth.credentials if auth else None
-    if not api_key or not expected_key or api_key != expected_key:
+    if not _matches(api_key, expected_key):
         masked_key = (api_key[:4] + "***") if api_key else "None"
         logger.warning(f"AUTH | Unauthorized access for {scope} | Key: {masked_key}")
         raise HTTPException(
