@@ -75,7 +75,8 @@ def main(monkeypatch):
 
 
 def paths(app: FastAPI) -> set[str]:
-    return {getattr(route, "path", "") for route in app.routes}
+    """The app's documented routes (FastAPI >= 0.137: app.routes is no longer a flat list)."""
+    return set(app.openapi()["paths"])
 
 
 def test_admin_on_the_api_listener_by_default(main, monkeypatch):
@@ -90,7 +91,8 @@ def test_admin_on_a_listener_of_its_own(main, monkeypatch):
     app, admin_app = main.build_apps()
     assert admin_app is not None
     assert not any(path.startswith("/admin") for path in paths(app))
-    assert {"/admin/retention/stats", "/health", "/docs"} <= paths(admin_app)
+    assert {"/admin/retention/stats", "/health"} <= paths(admin_app)
+    assert TestClient(admin_app).get("/docs").status_code == 200
     assert not any(path.startswith("/md") for path in paths(admin_app))
     # run by `uvicorn main:app` (not serve.py): nothing would serve the admin app
     with pytest.raises(RuntimeError, match="python serve.py"):

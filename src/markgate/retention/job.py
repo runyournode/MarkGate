@@ -16,6 +16,7 @@ import json
 import logging
 from collections.abc import Awaitable
 import uuid
+from typing import cast
 from datetime import UTC, datetime
 
 from config.settings import settings
@@ -67,7 +68,9 @@ async def _value[T](result: Awaitable[T] | T) -> T:
 
 
 async def _read_buffers() -> tuple[Buffer, list[str]]:
-    """Every flush taken and not yet deleted (this run's, and any left by a run cut short)."""
+    """Every flush taken and not yet deleted (this run's, and any left by a run cut short).
+    The client decodes responses (decode_responses=True): str, though redis-py types them
+    `bytes | str` (cast)."""
     client = redis_manager.client
     keys = [key async for key in client.scan_iter(match=FLUSH_PREFIX + "*", count=1000)]
     buffer = Buffer()
@@ -75,16 +78,18 @@ async def _read_buffers() -> tuple[Buffer, list[str]]:
         name = key.split(":", 3)[3]  # retention:flush:<run id>:<live key name>
         if name in (tracking.P_ACCESS, tracking.IMG_ACCESS):
             target = buffer.access if name == tracking.P_ACCESS else buffer.img_access
-            for member, score in await client.zrange(key, 0, -1, withscores=True):
+            scores = await client.zrange(key, 0, -1, withscores=True)
+            for member, score in cast(list[tuple[str, float]], scores):
                 target[member] = max(score, target.get(member, 0.0))
         elif name in (tracking.P_HITS, tracking.P_HIT_MS):
             counter = buffer.hits if name == tracking.P_HITS else buffer.hit_ms
-            for member, value in (await _value(client.hgetall(key))).items():
+            values = cast(dict[str, str], await _value(client.hgetall(key)))
+            for member, value in values.items():
                 counter[member] += int(value)
         elif name == tracking.P_INFO:
-            buffer.info.update(await _value(client.hgetall(key)))
+            buffer.info.update(cast(dict[str, str], await _value(client.hgetall(key))))
         elif name == tracking.EVENTS:
-            for raw in await _value(client.lrange(key, 0, -1)):
+            for raw in cast(list[str], await _value(client.lrange(key, 0, -1))):
                 if event := tracking.parse_event(raw):
                     buffer.events.append(event)
     return buffer, keys

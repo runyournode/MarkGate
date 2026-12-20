@@ -6,3 +6,6 @@ src/markgate/statics/*
 extra/
 # Git worktrees of other branches, checked out inside the main folder
 workingtree/
+# Secrets: never in the image (mounted at run time, see docker/compose.yaml)
+**/.env.secret
+**/.env_secret

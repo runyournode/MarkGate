@@ -8,13 +8,14 @@ COPY --from=ghcr.io/astral-sh/uv:0.10.12-python3.14-trixie-slim /usr/local/bin/u
 
 WORKDIR /app
 
-COPY pyproject.toml .python-version ./
+COPY pyproject.toml uv.lock .python-version ./
 RUN echo "# placeholder" > README.md
 
+# --locked: exactly the versions of uv.lock (universal: x86_64 and aarch64 alike), the ones the
+# tests ran with; fails if pyproject.toml and uv.lock disagree. Upgrades are commits (uv lock --upgrade).
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv venv \
-    && uv lock \
-    && uv sync --no-dev
+    && uv sync --locked --no-dev
 
 FROM python:3.14-slim-trixie
 
