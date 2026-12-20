@@ -68,7 +68,7 @@ class Periods:
         doc_days: int | None = None,
         image_days: int | None = None,
         failed_days: int | None = None,
-    ) -> "Periods":
+    ) -> Periods:
         """The given periods, the settings' for those not given."""
         return cls(
             settings.retention_doc_days if doc_days is None else doc_days,
@@ -167,7 +167,7 @@ class _Run:
                         self.real_now, purged_processings=1, freed_bytes=freed
                     )
                 self.touched_hashes.add(file_hash)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001  # one item's failure is reported, the purge goes on
             self.error(f"processing {member}", e)
 
     # --- 2. image folders -------------------------------------------------------------------
@@ -244,7 +244,7 @@ class _Run:
                         freed_bytes=freed,
                     )
                 self.touched_hashes.add(file_hash)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001  # one item's failure is reported, the purge goes on
             self.error(f"images {member}", e)
 
     # --- 3. sources -------------------------------------------------------------------------
@@ -281,7 +281,7 @@ class _Run:
                 self.counts["sources_freed_bytes"] += sum(obj.size for obj in objects)
                 if not self.dry_run:
                     await s3_delete_keys(obj.key for obj in objects)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001  # one item's failure is reported, the purge goes on
             self.error(f"source {file_hash}", e)
 
     # --- 4. failed requests, tombstones -----------------------------------------------------
@@ -298,7 +298,7 @@ class _Run:
             self.counts["failed_requests_freed_bytes"] = sum(obj.size for obj in old)
             if old and not self.dry_run:
                 await s3_delete_keys(obj.key for obj in old)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001  # one item's failure is reported, the purge goes on
             self.error("failed_requests", e)
 
     def tombstones(self) -> None:

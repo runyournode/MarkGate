@@ -16,33 +16,33 @@ import httpx
 import redis
 from fastapi import BackgroundTasks, HTTPException
 
+import doc_header
 from backends import BACKEND_HANDLERS
 from backends.utils import UpstreamProcessingError
 from config.loader import VERSION_CONFIGS
 from config.settings import settings
 from contracts import ProcessingConfig
-import doc_header
-from retention import tracking
 from locking import ClientDisconnected, processing_lock, run_unless_abandoned
-from schemas import Metadata
 from media import get_mime_type, mime_to_ext
+from retention import tracking
 from schemas import (
-    S3FileAliases,
     ExternalDocumentRequestHeaders,
-    ProcessedDocument,
     FailedRequestInfo,
+    Metadata,
+    ProcessedDocument,
+    S3FileAliases,
 )
 from storage import (
-    s3_manager,
-    s3_is_active,
-    s3_put_content,
-    s3_get_content,
-    s3_put_imgs,
-    s3_get_imgs,
-    s3_key_exists,
-    s3_get_pydantic,
-    s3_put_pydantic,
     redis_manager,
+    s3_get_content,
+    s3_get_imgs,
+    s3_get_pydantic,
+    s3_is_active,
+    s3_key_exists,
+    s3_manager,
+    s3_put_content,
+    s3_put_imgs,
+    s3_put_pydantic,
 )
 
 logger = logging.getLogger("markgate")
@@ -188,7 +188,7 @@ async def background_update_s3(
                         alias_key,
                         S3FileAliases(file_hash=file_hash, filenames=[filename]),
                     )
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001  # background S3 write: logged, never raised
                 logger.error(
                     f"BG [{version.value}] | ERROR during {step} | Hash: {file_hash} | File: {filename} | Error: {e}"
                 )
@@ -432,7 +432,7 @@ async def save_failed_request(
                 f"FAIL [{version.value}] | Saved failed request to S3 | Hash: {file_hash}"
             )
             return
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001  # S3 archive failed: local fallback
             logger.warning(
                 f"FAIL [{version.value}] | Could not save failed request to S3, trying local fallback | Error: {e}"
             )
@@ -446,7 +446,7 @@ async def save_failed_request(
             logger.info(
                 f"FAIL [{version.value}] | Saved failed request locally | Path: {local_dir} | Hash: {file_hash}"
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001  # fallback failed too: logged, the error answer goes out
             logger.error(
                 f"FAIL [{version.value}] | Could not save failed request locally | Error: {e}"
             )
@@ -581,7 +581,7 @@ async def _resolve_document(
         start = time.perf_counter()
         try:
             cached = await _read_cached(s3_content_key, s3_metadata_key)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001  # cache read failure: the cache is bypassed
             logger.warning(
                 f"CACHE [{version.value}] | READ ERROR - bypassing cache | File: {filename} | Error: {e}"
             )
@@ -667,7 +667,7 @@ async def _resolve_document(
                     version,
                     filename,
                 )
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001  # cache write failure: answered, not cached
                 logger.warning(
                     f"CACHE [{version.value}] | WRITE ERROR - result not cached | File: {filename} | Error: {e}"
                 )
@@ -843,7 +843,7 @@ async def resolve_request(
         if settings.verbose_errors and str(e):
             detail += f"\nRedis error: {e}"
         raise HTTPException(status_code=504, detail=detail)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # any backend failure becomes an HTTP error (upstream_failure_detail)
         duration = (time.perf_counter() - start_time) * 1000
         status, detail = upstream_failure_detail(e, version, filename, file_hash)
         logger.error(
@@ -950,7 +950,7 @@ async def check_backends_health() -> dict[str, tuple[str, str | None]]:
                     base_results[base_url] = ("ok", None)
                 else:
                     base_results[base_url] = ("degraded", f"HTTP {resp.status_code}")
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001  # health probe: a failure is a status
                 base_results[base_url] = ("unhealthy", str(e))
 
     result: dict[str, tuple[str, str | None]] = {}

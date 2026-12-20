@@ -50,7 +50,7 @@ def _iso(value: str) -> float:
 
 
 async def _main(args: argparse.Namespace) -> int:
-    async with lifespan(None):  # type: ignore[arg-type]  # the app isn't used
+    async with lifespan():  # no app: the CLI only needs the clients
         if not s3_is_active():
             print(
                 "S3 cache disabled (s3_cache_enabled = false): the retention index lives on S3.",

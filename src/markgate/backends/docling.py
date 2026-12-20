@@ -109,7 +109,7 @@ class DoclingQueryParams(BaseModel):
 class DoclingConfig(ProcessingConfig):
     content_addressed_images: ClassVar[bool] = True
 
-    backend_type: Literal["docling"]
+    backend_type: Literal["docling"]  # ty: ignore[incompatible-mutable-override]  # pydantic discriminator: narrows ProcessingConfig.backend_type
     query_params: DoclingQueryParams = DoclingQueryParams()
 
     poll_interval_s: float

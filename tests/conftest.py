@@ -21,14 +21,14 @@ os.environ.setdefault("BACKEND_CONFIG_PATH", str(_FIXTURE_BACKEND_CONFIG))
 # In-memory S3 (the `s3` fixture), shared by the storage / services / locking tests
 # ---------------------------------------------------------------------------
 
-import asyncio  # noqa: E402
-from datetime import UTC, datetime, timedelta  # noqa: E402
-from email.utils import format_datetime  # noqa: E402
-from contextlib import asynccontextmanager  # noqa: E402
-from types import SimpleNamespace  # noqa: E402
+import asyncio
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
+from types import SimpleNamespace
 
-import pytest  # noqa: E402
-from botocore.exceptions import ClientError  # noqa: E402
+import pytest
+from botocore.exceptions import ClientError
 
 
 class _Body:

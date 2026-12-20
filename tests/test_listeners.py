@@ -95,9 +95,8 @@ def test_admin_on_a_listener_of_its_own(main, monkeypatch):
     assert TestClient(admin_app).get("/docs").status_code == 200
     assert not any(path.startswith("/md") for path in paths(admin_app))
     # run by `uvicorn main:app` (not serve.py): nothing would serve the admin app
-    with pytest.raises(RuntimeError, match="python serve.py"):
-        with TestClient(app):
-            pass
+    with pytest.raises(RuntimeError, match="python serve.py"), TestClient(app):
+        pass
 
 
 def test_disabled_admin_has_no_listener(main, monkeypatch):

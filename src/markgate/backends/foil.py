@@ -14,7 +14,7 @@ of the served file's sha256.
 import base64
 import json
 from enum import StrEnum
-from typing import Any, ClassVar, Literal
+from typing import Annotated, Any, ClassVar, Literal
 
 import httpx
 from fastapi import Query
@@ -66,22 +66,26 @@ class SpreadsheetOverrides(BaseModel):
     @classmethod
     def as_query(
         cls,
-        spreadsheet_mode: SpreadsheetMode | None = Query(
-            None,
-            description="Override this Version's spreadsheet conversion strategy "
-            "(auto/pandas/ocr/both). Ignored for non-spreadsheet inputs. "
-            '**Only has an effect on backend_type="foil" Versions** — accepted (no error) but '
-            "silently discarded, with no effect, on every other backend_type (docling, xberg, ...).",
-        ),
-        excel_min_output_ratio: float | None = Query(
-            None,
-            ge=0.0,
-            description="Override the sparse-output threshold that triggers PDF+OCR fallback "
-            "in 'auto' mode. Ignored outside 'auto' mode and for non-spreadsheet inputs. "
-            '**Only has an effect on backend_type="foil" Versions** — accepted (no error) but '
-            "silently discarded, with no effect, on every other backend_type (docling, xberg, ...).",
-        ),
-    ) -> "SpreadsheetOverrides":
+        spreadsheet_mode: Annotated[
+            SpreadsheetMode | None,
+            Query(
+                description="Override this Version's spreadsheet conversion strategy "
+                "(auto/pandas/ocr/both). Ignored for non-spreadsheet inputs. "
+                '**Only has an effect on backend_type="foil" Versions** — accepted (no error) but '
+                "silently discarded, with no effect, on every other backend_type (docling, xberg, ...).",
+            ),
+        ] = None,
+        excel_min_output_ratio: Annotated[
+            float | None,
+            Query(
+                ge=0.0,
+                description="Override the sparse-output threshold that triggers PDF+OCR fallback "
+                "in 'auto' mode. Ignored outside 'auto' mode and for non-spreadsheet inputs. "
+                '**Only has an effect on backend_type="foil" Versions** — accepted (no error) but '
+                "silently discarded, with no effect, on every other backend_type (docling, xberg, ...).",
+            ),
+        ] = None,
+    ) -> SpreadsheetOverrides:
         return cls(
             spreadsheet_mode=spreadsheet_mode,
             excel_min_output_ratio=excel_min_output_ratio,
@@ -129,11 +133,11 @@ class FoilRouteAlias(BaseModel):
 class FoilConfig(ProcessingConfig):
     content_addressed_images: ClassVar[bool] = True
 
-    backend_type: Literal["foil"]
+    backend_type: Literal["foil"]  # ty: ignore[incompatible-mutable-override]  # pydantic discriminator: narrows ProcessingConfig.backend_type
     query_params: FoilQueryParams = FoilQueryParams()
     aliases: list[FoilRouteAlias] = Field(default_factory=list)
 
-    def with_overrides(self, overrides: SpreadsheetOverrides | None) -> "FoilConfig":
+    def with_overrides(self, overrides: SpreadsheetOverrides | None) -> FoilConfig:
         """Return a copy of this config with `overrides` merged over its query_params.
 
         Reconstructs FoilQueryParams (rather than model_copy(update=...)) so the merge is

@@ -130,7 +130,7 @@ async def _record(
                     EVENTS_CAP,
                 ],
             )
-    except Exception as e:  # never fails a request: at worst an access date is missed
+    except Exception as e:  # noqa: BLE001  # never fails a request: at worst an access date is missed
         logger.warning(
             f"RETENTION | access not recorded | {processing or images} | {e!r}"
         )

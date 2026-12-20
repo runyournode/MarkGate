@@ -109,7 +109,7 @@ async def exclusive(request: Any) -> AsyncIterator[bool]:
                 if not await redis.set(_lock_key(), token, nx=True, ex=_LOCK_TTL_S):
                     yield False
                     return
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001  # no lock service: the purge goes on, unlocked
                 log.warning(
                     "MarkGate images purge: Redis lock unavailable, going on: %s", e
                 )
@@ -120,7 +120,7 @@ async def exclusive(request: Any) -> AsyncIterator[bool]:
             if token is not None:
                 try:
                     await redis.eval(_RELEASE_SCRIPT, 1, _lock_key(), token)
-                except Exception as e:  # expires on its own after _LOCK_TTL_S
+                except Exception as e:  # noqa: BLE001  # expires on its own after _LOCK_TTL_S
                     log.warning("MarkGate images purge: Redis lock not released: %s", e)
 
 
@@ -424,7 +424,7 @@ async def purge(
             try:
                 # Open WebUI's DELETE /api/v1/files/{id}: storage, row, chat links, vectors, event
                 await delete(request=request, id=fid, user=owners[f.user_id], db=None)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001  # one file's failure is counted, the purge goes on
                 log.error("MarkGate images purge: could not delete file %s: %s", fid, e)
                 stats["errors"] += 1
                 continue
@@ -462,8 +462,10 @@ def report(stats: dict, *, dry_run: bool, valves: Any, seconds: float) -> str:
     lines = [
         f"**{title}** ({seconds:.1f} s)",
         "",
-        f"Images returned more than {valves.retention_days:g} days ago, "
-        f"at most {valves.scan_window_days:g} days before that.",
+        (
+            f"Images returned more than {valves.retention_days:g} days ago, "
+            f"at most {valves.scan_window_days:g} days before that."
+        ),
         "",
         "| | |",
         "|---|---:|",

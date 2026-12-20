@@ -12,8 +12,8 @@ from typing import Annotated, Any
 import redis
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from locking import _redis_now
 from config.settings import settings
+from locking import _redis_now
 from retention import display, job, stats
 from retention.purge import Periods
 from security import verify_api_key_admin
@@ -44,8 +44,8 @@ async def _logged(run_id: str, **kwargs: Any) -> None:
         logger.warning(
             f"RETENTION | run {run_id} not started: another run is in progress"
         )
-    except Exception as e:
-        logger.error(f"RETENTION | run {run_id} failed: {e!r}", exc_info=True)
+    except Exception:
+        logger.exception(f"RETENTION | run {run_id} failed")
 
 
 async def _start(**kwargs: Any) -> dict:

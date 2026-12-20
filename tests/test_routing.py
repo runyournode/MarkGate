@@ -3,6 +3,7 @@ config/auto_selector_demo.py (the shipped example), and auto_routes.py (the /aut
 """
 
 import asyncio
+import dataclasses
 from enum import Enum
 
 import pytest
@@ -25,17 +26,16 @@ FakeVersion = Enum("FakeVersion", {"foil": "foil"}, type=str)
 
 
 def make_ctx(**overrides) -> BackendSelectionContext:
-    defaults = dict(
-        file_content=b"hello",
-        filename="test.pdf",
-        extension=".pdf",
-        declared_content_type="application/pdf",
-        sniffed_mime="application/pdf",
-        size_bytes=5,
-        available_versions={},
-    )
-    defaults.update(overrides)
-    return BackendSelectionContext(**defaults)
+    defaults = {
+        "file_content": b"hello",
+        "filename": "test.pdf",
+        "extension": ".pdf",
+        "declared_content_type": "application/pdf",
+        "sniffed_mime": "application/pdf",
+        "size_bytes": 5,
+        "available_versions": {},
+    }
+    return BackendSelectionContext(**(defaults | overrides))
 
 
 class TestLoadSelector:
@@ -76,12 +76,12 @@ class TestBackendSelectionContextAndSelection:
 
     def test_context_is_frozen(self):
         ctx = make_ctx()
-        with pytest.raises(Exception):
+        with pytest.raises(dataclasses.FrozenInstanceError):
             ctx.size_bytes = 999  # type: ignore[misc]
 
     def test_selection_is_frozen(self):
         selection = BackendSelection(version=FakeVersion.foil)
-        with pytest.raises(Exception):
+        with pytest.raises(dataclasses.FrozenInstanceError):
             selection.version = FakeVersion.foil  # type: ignore[misc]
 
 

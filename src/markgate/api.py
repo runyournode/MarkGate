@@ -24,13 +24,15 @@ from fastapi import (
     Query,
     Request,
 )
-from fastapi.responses import JSONResponse, FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 import responders
-from retention import tracking
 from backends.foil import SpreadsheetOverrides
+from config.loader import VERSION_CONFIGS, Version
 from media import image_mime
+from retention import tracking
 from schemas import (
+    DependenciesHealth,
     ExternalDocumentRequestHeaders,
     ImagePayload,
     ImagesRequest,
@@ -38,12 +40,10 @@ from schemas import (
     ProcessedDocumentOut,
     ProxyOutput,
     ServiceHealth,
-    DependenciesHealth,
 )
 from security import verify_api_key, verify_api_key_images
 from services import check_backends_health, get_images_by_name
 from storage import check_redis_health, check_s3_health, s3_is_active
-from config.loader import VERSION_CONFIGS, Version
 
 logger = logging.getLogger("markgate")
 
@@ -195,7 +195,7 @@ async def get_images(
         )
     try:
         images, missing = await get_images_by_name(request.source_sha256, config, names)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # S3 failure: a 502, never a 500
         logger.error(
             f"IMAGES [{request.engine}] | S3 read failed | Hash: {request.source_sha256} | Error: {e}"
         )

@@ -59,7 +59,7 @@ class ProcessingConfig(BaseModel):
         content_addressed_images; base: no image lookup by name."""
         return None
 
-    def with_overrides(self, overrides: Any) -> "ProcessingConfig":
+    def with_overrides(self, overrides: Any) -> ProcessingConfig:
         """Apply per-request overrides on top of this (TOML-configured) config, if this backend
         supports any. Base: no-op — most backends only expose statically-configured params.
         """

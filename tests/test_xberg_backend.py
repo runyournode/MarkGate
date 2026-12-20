@@ -1,6 +1,8 @@
 """Tests for backends/xberg.py's config schema — construction, param resolution, and the
 inert base-class with_overrides/cache_key defaults (xberg doesn't override either)."""
 
+from typing import ClassVar
+
 from backends.xberg import XbergConfig, XbergQueryParams, _simplify_metadata
 
 
@@ -62,7 +64,7 @@ class TestXbergQueryParams:
 class TestSimplifyMetadata:
     # Real shape returned by a running xberg instance (see backends/xberg.py's
     # _simplify_metadata docstring for why it's flattened/filtered).
-    RAW = {
+    RAW: ClassVar[dict] = {
         "created_at": "2011-11-18T11:11:24Z",
         "modified_at": "2011-11-21T10:42:12Z",
         "format": {

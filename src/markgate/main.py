@@ -9,7 +9,7 @@ Two apps when /admin/* has a listener of its own (admin_listen_port): `app` (the
 """
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -30,7 +30,7 @@ logger = logging.getLogger("markgate")
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     """S3 / Redis clients (storage.lifespan), then the daily retention trigger. The only
     lifespan: the admin app has none and uses the clients started here (same process)."""
     if app.state.admin_app is not None and not listeners.launched:

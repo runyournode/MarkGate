@@ -6,11 +6,11 @@ import hashlib
 import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from email.utils import parsedate_to_datetime
-from contextlib import asynccontextmanager, AsyncExitStack
-from typing import TYPE_CHECKING, TypeVar, Type, Any
+from typing import TYPE_CHECKING, Any
 
 import aioboto3
 from botocore.config import Config as BotoConfig
@@ -78,7 +78,7 @@ async def check_redis_health() -> tuple[str, str | None]:
         if not await ping:
             raise RuntimeError("Redis ping did not return PONG")
         return "ok", None
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # health probe: a failure is a status
         return "unhealthy", str(e)
 
 
@@ -93,15 +93,13 @@ async def check_s3_health() -> tuple[str, str | None]:
     try:
         await s3_manager.client.head_bucket(Bucket=settings.s3_bucket)
         return "ok", None
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # health probe: a failure is a status
         return "degraded", str(e)
 
 
 # ---------------------------------------------------------------------------
 # S3 I/O helpers
 # ---------------------------------------------------------------------------
-
-T = TypeVar("T", bound=BaseModel)
 
 
 async def s3_key_exists(key: str) -> bool:
@@ -112,7 +110,7 @@ async def s3_key_exists(key: str) -> bool:
     except ClientError as e:
         if e.response["Error"]["Code"] == "404":
             return False
-        raise e
+        raise
 
 
 async def s3_head_size(key: str) -> int | None:
@@ -208,7 +206,7 @@ async def s3_get_imgs(root_img_key: str, names: list[str]) -> dict[str, bytes]:
     return {name: data for name, data in zip(names, found) if data is not None}
 
 
-async def s3_get_pydantic(key: str, base_model: Type[T]) -> T:
+async def s3_get_pydantic[T: BaseModel](key: str, base_model: type[T]) -> T:
     """Retrieve an S3 object and deserialize it as a Pydantic model."""
     response = await s3_manager.client.get_object(Bucket=settings.s3_bucket, Key=key)
     async with response["Body"] as stream:
@@ -336,7 +334,7 @@ def content_md5_handler(
     about 1 GB/s, a source file can weigh 100 MB), off the event loop."""
 
     async def add_content_md5(
-        model: "OperationModel", params: dict[str, Any], **_: Any
+        model: OperationModel, params: dict[str, Any], **_: Any
     ) -> None:
         checksum = model.http_checksum
         required = model.http_checksum_required or checksum.get(
@@ -405,7 +403,7 @@ async def check_s3_compatibility() -> None:
                 await s3_manager.client.delete_object(
                     Bucket=settings.s3_bucket, Key=key
                 )
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001  # cleanup only
                 logger.warning(f"S3 | probe object {key} left behind: {e!r}")
 
 
@@ -476,7 +474,7 @@ redis_manager = RedisManager()
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI):
+async def lifespan(_app: FastAPI | None = None):
     """Start and stop S3 and Redis clients.
     S3 is only initialized when S3_CACHE_ENABLED=True.
     """
@@ -544,7 +542,7 @@ async def lifespan(_app: FastAPI):
                     raise RuntimeError(
                         f"S3 compatibility check failed ({options}): {e}"
                     ) from e
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001  # check could not run (S3 unreachable): degraded, as before
                     logger.warning(
                         f"S3 OK ({options}), but its compatibility check could not run: {e!r}"
                     )

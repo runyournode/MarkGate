@@ -39,7 +39,7 @@ async def _engine(root: str, objects: dict[str, S3Object]) -> str | None:
         data = await s3_get_bytes(key)
         engine = json.loads(data or b"{}").get("extraction_engine")
         return engine if isinstance(engine, str) else None
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # an unreadable object is skipped, the rebuild goes on
         logger.warning(f"RETENTION | rebuild: unreadable {key}: {e}")
         return None
 

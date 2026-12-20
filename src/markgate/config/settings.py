@@ -1,7 +1,7 @@
 import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Literal, Optional, Self
+from typing import Literal, Self
 
 from dotenv import load_dotenv
 from pydantic import Field, field_validator, model_validator
@@ -43,7 +43,7 @@ class Settings(BaseSettings):
 
     # Logging
     log_level: str = "INFO"
-    log_file: Optional[str] = None
+    log_file: str | None = None
     log_max_bytes: int = 10 * 1024 * 1024  # 10 MB
     log_backup_count: int = 5
 

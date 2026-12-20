@@ -141,7 +141,7 @@ class Index:
         conn.row_factory = sqlite3.Row
 
     @classmethod
-    def new(cls) -> "Index":
+    def new(cls) -> Index:
         conn = sqlite3.connect(":memory:", check_same_thread=False)
         conn.executescript(_DDL)
         index = cls(conn)
@@ -150,7 +150,7 @@ class Index:
         return index
 
     @classmethod
-    def from_bytes(cls, data: bytes) -> "Index":
+    def from_bytes(cls, data: bytes) -> Index:
         """Load an index; raises CorruptIndex if it isn't a sound one."""
         conn = sqlite3.connect(":memory:", check_same_thread=False)
         try:

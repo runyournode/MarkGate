@@ -21,17 +21,12 @@ dependencies = [
     "pydantic>=2.12.5",
 ]
 
-[tool.uv]
-constraint-dependencies = [
-    "starlette>=1.0.1",  # CVE-2026-48710 (pulled by FastAPI)
-]
-
 [dependency-groups]
 dev = [
-    "ruff==0.15.6",
-    "ty==0.0.23",
+    "ruff==0.17.8",
+    "ty==1.5.0",
     "types-aiobotocore[s3]>=3.0.0",
-    "tombi==0.9.11",
+    "tombi==1.12.1",
     "pytest>=8.0.0",
 ]
 # Extra dependencies for a custom AUTO_SELECTOR_PATH module (e.g. a PDF-parsing library for a
@@ -39,6 +34,19 @@ dev = [
 # selector, which needs nothing extra. Add whatever your own selector imports here, and
 # `uv sync --group auto-routing` (or bake it into the image) wherever AUTO_ROUTE_ENABLED=true.
 auto-routing = []
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv]
+constraint-dependencies = [
+    "starlette>=1.0.1",  # CVE-2026-48710 (pulled by FastAPI)
+]
+
+[tool.ruff]
+# Modules import each other bare (`import storage`, `from config.settings import ...`): first-party.
+src = ["src/markgate", "tests"]
 
 [tool.ty.environment]
 extra-paths = ["src/markgate"]
@@ -51,10 +59,6 @@ pythonpath = ["src/markgate"]
 [[tool.tombi.schemas]]
 path = "schemas/backends.schema.json"
 include = ["**/backend_config.toml"]
-
-[build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/markgate"]

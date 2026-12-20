@@ -14,15 +14,17 @@ import asyncio
 import inspect
 import json
 import logging
-from collections.abc import Awaitable
 import uuid
-from typing import cast
+from collections.abc import Awaitable
 from datetime import UTC, datetime
+from typing import cast
+
+import redis
 
 from config.settings import settings
 from locking import _redis_now, try_lock
-from retention import display, purge as purge_module
-from retention import tracking
+from retention import display, tracking
+from retention import purge as purge_module
 from retention.index import (
     BACKUP_PREFIX,
     BACKUPS_KEPT,
@@ -167,7 +169,7 @@ async def _warn_eviction(report: dict) -> None:
         policy = (await redis_manager.client.config_get("maxmemory-policy")).get(
             "maxmemory-policy"
         )
-    except Exception:  # CONFIG may be disabled (managed Redis)
+    except redis.exceptions.RedisError:  # CONFIG may be disabled (managed Redis)
         return
     if policy and policy != "noeviction":
         message = (

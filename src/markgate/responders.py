@@ -9,9 +9,9 @@ module here rather than living alongside routes, since two different route sourc
 decorators in api.py, dynamically generated routes in alias_routes.py) both need it identically.
 """
 
-import time
 import asyncio
 import logging
+import time
 from enum import Enum
 from typing import NamedTuple
 
@@ -117,7 +117,7 @@ async def as_json_with_images(result: ProcessResult) -> ProcessedDocumentOut:
             result.version,
             result.filename,
         )
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # S3 read failure: logged, the answer goes out without
         logger.error(
             f"CACHE [{result.version.value}] | S3 image retrieval failed | File: {result.filename} | Error: {e}"
         )
@@ -147,7 +147,7 @@ async def as_archive(result: ProcessResult) -> Response:
             result.version,
             result.filename,
         )
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # S3 read failure: logged, the archive goes out without
         logger.warning(
             f"CACHE [{result.version.value}] | DOWNLOAD | S3 image retrieval failed | File: {result.filename} | Error: {e}"
         )

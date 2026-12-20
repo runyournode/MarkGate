@@ -6,7 +6,7 @@ failed job gives the day back, so another check (any instance) retries it."""
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
@@ -51,13 +51,13 @@ async def _loop() -> None:
     while True:
         try:
             await tick()
-        except Exception as e:
-            logger.error(f"RETENTION | daily job failed: {e!r}", exc_info=True)
+        except Exception:
+            logger.exception("RETENTION | daily job failed")
         await asyncio.sleep(settings.retention_check_interval_s)
 
 
 @asynccontextmanager
-async def running() -> AsyncIterator[None]:
+async def running() -> AsyncGenerator[None]:
     """Run the daily trigger for the app's lifetime (only with the S3 cache enabled)."""
     task = asyncio.create_task(_loop()) if settings.s3_cache_enabled else None
     try:

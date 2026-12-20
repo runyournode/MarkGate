@@ -438,7 +438,7 @@ def test_failed_requests_and_old_tombstones(s3):
         )
         report = (await job.run_job(purge=True))["purge_report"]
         assert report["failed_requests_purged"] == 1
-        assert list(k for k in s3.objects if k.startswith("failed_requests/")) == [
+        assert [k for k in s3.objects if k.startswith("failed_requests/")] == [
             "failed_requests/new/error.json"
         ]
         assert report["tombstones_forgotten"] == 1

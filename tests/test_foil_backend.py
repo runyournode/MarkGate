@@ -11,13 +11,13 @@ import pytest
 
 from backends import foil
 from backends.docling import DoclingConfig
-from backends.xberg import XbergConfig
 from backends.foil import (
     FoilConfig,
     FoilQueryParams,
     SpreadsheetMode,
     SpreadsheetOverrides,
 )
+from backends.xberg import XbergConfig
 
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 PDF_MIME = "application/pdf"

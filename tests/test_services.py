@@ -11,8 +11,8 @@ import pytest
 from fastapi import BackgroundTasks, HTTPException
 
 import services
-from backends.utils import UpstreamProcessingError
 from backends.foil import FoilConfig, FoilQueryParams
+from backends.utils import UpstreamProcessingError
 from schemas import ExternalDocumentRequestHeaders, Metadata, ProcessedDocument
 
 
@@ -221,8 +221,10 @@ class TestUpstreamFailureDetail:
     def test_not_verbose_gives_backend_reason(self, monkeypatch):
         assert self._detail(monkeypatch, False, self.DOCLING_ERROR) == (
             502,
-            "[v1] Processing failed for 'f.pdf': "
-            "[VlmPipeline] HTML table exceeds 1000 grid cells (sha256: abababababab)",
+            (
+                "[v1] Processing failed for 'f.pdf': "
+                "[VlmPipeline] HTML table exceeds 1000 grid cells (sha256: abababababab)"
+            ),
         )
 
     def test_not_verbose_hides_url_and_raw_body(self, monkeypatch):

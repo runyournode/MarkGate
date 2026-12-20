@@ -48,7 +48,7 @@ import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any, Literal, NamedTuple
+from typing import Any, ClassVar, Literal, NamedTuple
 
 import aiohttp
 from pydantic import BaseModel, Field
@@ -161,7 +161,7 @@ class Tools:
 
     # (sha256, engine, image id) -> time it was reported missing. Class-level: the tool module is cached by
     # open-webui, so this survives across calls and stops the model from asking again in a loop.
-    _missing_cache: dict[tuple[str, str, str], float] = {}
+    _missing_cache: ClassVar[dict[tuple[str, str, str], float]] = {}
 
     def __init__(self):
         self.valves = self.Valves()
@@ -491,7 +491,7 @@ class Tools:
                     return "unavailable", {}
         except _FatalError:
             raise
-        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        except (TimeoutError, aiohttp.ClientError) as e:
             log.warning("MarkGate /images unreachable: %s", e)
             return "unavailable", {}
 
@@ -546,7 +546,7 @@ class _Resolver:
         its row by primary key (owner, meta, start of the text)."""
         try:
             f = await _read_file(item.id)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001  # unreadable file: no images from it
             log.warning("MarkGate images: file %s unavailable: %s", item.id, e)
             return []
         if f is None:
@@ -680,7 +680,7 @@ async def _read_file(file_id: str) -> _FileRow | None:
         async with get_async_db_context() as db:
             row = (await db.execute(stmt)).first()
         return _FileRow(row[0], row[1], row[2], row[3], row[4] or "") if row else None
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # targeted read failed: full read
         log.warning("MarkGate images: targeted file read failed (%s), full read", e)
     from open_webui.models.files import Files
 
@@ -698,11 +698,11 @@ async def _search(
         return {}
     try:
         return await _search_sql(file_ids, knowledge_ids, image_ids, limit)
-    except Exception as e:  # not PostgreSQL, or open-webui's schema changed
+    except Exception as e:  # noqa: BLE001  # not PostgreSQL, or open-webui's schema changed
         log.warning("MarkGate images: SQL search failed (%s), scanning", e)
     try:
         return await _search_scan(file_ids, knowledge_ids, image_ids, limit)
-    except Exception as e:  # not running inside open-webui
+    except Exception as e:  # noqa: BLE001  # not running inside open-webui
         log.warning("MarkGate images: files unavailable: %s", e)
         return {}
 
@@ -725,7 +725,7 @@ async def _can_read(
         for knowledge_id in knowledge_ids:
             if await Knowledges.has_file(knowledge_id, f.id):
                 return True
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # membership unknown: access check next
         log.debug("Knowledge membership check failed: %s", e)
     try:
         from open_webui.models.users import Users
@@ -733,7 +733,7 @@ async def _can_read(
 
         u = await Users.get_user_by_id(user_id) if user_id else None
         return bool(u) and await has_access_to_file(f.id, "read", u)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # access unknown: refused
         log.debug("Access check failed for file %s: %s", f.id, e)
         return False
 
@@ -873,5 +873,5 @@ class _Emitter:
             await self._emitter(
                 {"type": "status", "data": {"description": description, "done": done}}
             )
-        except Exception:
-            pass
+        except Exception as e:  # noqa: BLE001  # a status update never breaks the tool
+            log.debug("MarkGate images: status not emitted: %s", e)

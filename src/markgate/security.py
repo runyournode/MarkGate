@@ -1,12 +1,13 @@
 import logging
 import secrets
+from collections.abc import Callable, Coroutine
 from enum import Enum
-from typing import Callable, Coroutine, TypeGuard
+from typing import Annotated, TypeGuard
 
 from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from config.loader import Version, VERSION_CONFIGS
+from config.loader import VERSION_CONFIGS, Version
 from config.settings import settings
 
 logger = logging.getLogger("markgate")
@@ -49,7 +50,7 @@ def _check_bearer(version: Enum, auth: HTTPAuthorizationCredentials | None) -> s
 
 async def verify_api_key(
     version: Version,
-    auth: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    auth: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
 ) -> str:
     """Check that the client's Bearer token matches the expected key for this version."""
     return _check_bearer(version, auth)
@@ -65,7 +66,7 @@ def make_alias_api_key_verifier(
     key as the parent Version — an alias never gets its own API key."""
 
     async def _verify(
-        auth: HTTPAuthorizationCredentials | None = Depends(_bearer),
+        auth: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
     ) -> str:
         return _check_bearer(version, auth)
 
@@ -89,7 +90,7 @@ def _check_dedicated_bearer(
 
 
 async def verify_api_key_auto(
-    auth: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    auth: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
 ) -> str:
     """Check the client's Bearer token for /auto/* routes.
 
@@ -102,7 +103,7 @@ async def verify_api_key_auto(
 
 
 async def verify_api_key_images(
-    auth: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    auth: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
 ) -> str:
     """Check the client's Bearer token for POST /images against CLIENT_API_KEY_IMAGES (images
     are looked up by document hash, not through a Version). Fails closed if it's unset."""
@@ -110,7 +111,7 @@ async def verify_api_key_images(
 
 
 async def verify_api_key_admin(
-    auth: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    auth: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
 ) -> str:
     """Check the client's Bearer token for /admin/* routes against CLIENT_API_KEY_ADMIN. Fails
     closed if it's unset."""

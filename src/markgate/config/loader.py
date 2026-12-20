@@ -25,8 +25,8 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from contracts import ProcessingConfig, resolve_env_placeholders  # noqa: F401
 from config.settings import settings
+from contracts import ProcessingConfig, resolve_env_placeholders
 
 
 class ResolvedAlias(NamedTuple):

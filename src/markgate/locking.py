@@ -23,7 +23,7 @@ processing for nobody or a processing done again, never a wrong result.
 import asyncio
 import logging
 import uuid
-from collections.abc import AsyncIterator, Coroutine
+from collections.abc import AsyncGenerator, Coroutine
 from contextlib import asynccontextmanager, suppress
 from typing import Any
 
@@ -57,7 +57,7 @@ def waiters_key(lock_name: str) -> str:
 
 
 @asynccontextmanager
-async def watch_disconnect(request: Request | None) -> AsyncIterator[asyncio.Event]:
+async def watch_disconnect(request: Request | None) -> AsyncGenerator[asyncio.Event]:
     """An Event set as soon as the client of `request` disconnects (never set without request).
 
     Must be entered once the body is read: the next ASGI message is then the disconnect.
@@ -137,7 +137,7 @@ async def _acquire(lock: Lock, lock_name: str, disconnected: asyncio.Event) -> N
     finally:
         try:
             await redis_manager.client.zrem(waiters_key(lock_name), member)
-        except Exception as e:  # expires on its own after WAITER_TTL_S
+        except Exception as e:  # noqa: BLE001  # expires on its own after WAITER_TTL_S
             logger.warning(f"LOCK | Could not unregister waiter | {lock_name} | {e}")
 
 
@@ -157,7 +157,7 @@ async def _keep_alive(lock: Lock, lock_name: str) -> None:
                 f"LOCK | LOST before renewal (TTL {ttl}s ran out) | {lock_name}"
             )
             return
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001  # Redis hiccup: retried, the lock is only given up once lost
             delay = min(RENEW_RETRY_S, interval)
             logger.warning(
                 f"LOCK | Renewal failed, retry in {delay:.0f}s | {lock_name} | {e}"
@@ -167,7 +167,7 @@ async def _keep_alive(lock: Lock, lock_name: str) -> None:
 @asynccontextmanager
 async def processing_lock(
     lock_name: str, disconnected: asyncio.Event
-) -> AsyncIterator[None]:
+) -> AsyncGenerator[None]:
     """Hold the Redis lock `lock_name` for the block, its TTL renewed meanwhile.
 
     Raises ClientDisconnected if the client leaves while waiting, LockError on
@@ -183,14 +183,12 @@ async def processing_lock(
         await asyncio.wait({keep_alive})
         try:
             await lock.release()
-        except (
-            Exception
-        ) as e:  # lost (LockNotOwnedError) or Redis down: the TTL frees it
+        except Exception as e:  # noqa: BLE001  # lost (LockNotOwnedError) or Redis down: the TTL frees it
             logger.warning(f"LOCK | Release failed | {lock_name} | {e!r}")
 
 
 @asynccontextmanager
-async def try_lock(lock_name: str) -> AsyncIterator[Lock | None]:
+async def try_lock(lock_name: str) -> AsyncGenerator[Lock | None]:
     """Take the Redis lock `lock_name` if free (one SET NX, no wait) and hold it for the block,
     its TTL renewed meanwhile. Yields the lock (check `await lock.owned()` before an action that
     must not run twice), or None when someone else holds it."""
@@ -206,7 +204,7 @@ async def try_lock(lock_name: str) -> AsyncIterator[Lock | None]:
         await asyncio.wait({keep_alive})
         try:
             await lock.release()
-        except Exception as e:  # lost or Redis down: the TTL frees it
+        except Exception as e:  # noqa: BLE001  # lost or Redis down: the TTL frees it
             logger.warning(f"LOCK | Release failed | {lock_name} | {e!r}")
 
 
@@ -235,7 +233,7 @@ async def run_unless_abandoned[T](
         while not task.done() and settings.cancel_upstream_on_client_disconnect:
             try:
                 waiting = await count_waiters(lock_name)
-            except Exception as e:  # can't tell: keep going, the safe side
+            except Exception as e:  # noqa: BLE001  # can't tell: keep going, the safe side
                 logger.warning(f"PROC {label} | CLIENT GONE | waiters unknown | {e}")
                 waiting = None
             if waiting == 0:

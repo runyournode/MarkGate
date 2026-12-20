@@ -55,7 +55,7 @@ class XbergQueryParams(BaseModel):
 
 
 class XbergConfig(ProcessingConfig):
-    backend_type: Literal["xberg"]
+    backend_type: Literal["xberg"]  # ty: ignore[incompatible-mutable-override]  # pydantic discriminator: narrows ProcessingConfig.backend_type
     query_params: XbergQueryParams = XbergQueryParams()
 
     def get_raw_query_params(self) -> dict[str, Any]:

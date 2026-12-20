@@ -11,9 +11,9 @@ with the foil images folder: the purge therefore deletes explicit keys (OWN_FILE
 the backend recognizes), never a whole prefix.
 """
 
-from contracts import ProcessingConfig
 from backends.docling import DoclingConfig
 from backends.foil import FoilConfig
+from contracts import ProcessingConfig
 
 DOCUMENTS = "documents/"
 OWN_FILES = ("content.md", "metadata.json", "_images_names.txt")

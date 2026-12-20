@@ -190,7 +190,7 @@ def cli_storage(s3, monkeypatch):
     """The CLI's storage lifespan replaced by the in-memory S3 of the `s3` fixture."""
 
     @contextlib.asynccontextmanager
-    async def lifespan(_app):
+    async def lifespan(_app=None):
         yield
 
     monkeypatch.setattr(cli, "lifespan", lifespan)

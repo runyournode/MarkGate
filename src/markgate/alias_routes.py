@@ -28,10 +28,10 @@ from fastapi import (
 from fastapi.responses import Response
 
 import responders
+from config.loader import ALIAS_ROUTES
 from contracts import ProcessingConfig
 from schemas import ExternalDocumentRequestHeaders, ProcessedDocumentOut, ProxyOutput
 from security import make_alias_api_key_verifier
-from config.loader import ALIAS_ROUTES
 
 
 def _alias_equivalent_description(equivalent_path: str, overrides: Any) -> str:
