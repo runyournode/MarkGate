@@ -1,7 +1,7 @@
 # server_config.toml — MarkGate infrastructure settings
 #
 # Non-secret infrastructure settings for MarkGate.
-# Secrets (S3_ACCESS_KEY, S3_SECRET_KEY, API keys) go in .env_secret.
+# Secrets (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, API keys) go in .env_secret.
 #
 # Priority: environment variables > .env_secret > this file > field defaults.
 # All keys are case-insensitive.
@@ -29,12 +29,21 @@ verbose_errors = true   # true = forward dependency error details to client (dev
 
 # ---------------------------------------------------------------------------
 # S3 Cache Storage
+# Keys with a standard AWS name keep it (same environment variable as every AWS tool). Unset,
+# botocore resolves them as usual: AWS_* environment variables, ~/.aws files, IAM role.
 # ---------------------------------------------------------------------------
 s3_cache_enabled = true   # false = disable caching entirely (always call upstream)
-s3_endpoint = "http://garage:3900"
+aws_endpoint_url_s3 = "http://garage:3900"
+aws_default_region = "garage"
 s3_bucket = "markgate-cache"
-s3_region = "garage"
-# s3_access_key and s3_secret_key go in .env_secret
+# AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY go in .env_secret
+#
+# Compatibility with S3-compatible stores that predate the flexible checksums (2025), e.g.
+# Scality 8.x: MarkGate checks at startup that the store keeps what it writes and accepts its
+# deletes, and refuses to start otherwise, saying which of these to set.
+# aws_request_checksum_calculation = "when_supported"   # when_supported (default) | when_required — when_required: no checksum on uploads, hence no aws-chunked upload over HTTPS (stores that don't support it reject it, or keep the encoding in the object)
+# aws_response_checksum_validation = "when_supported"   # when_supported (default) | when_required — when_required: response checksums checked only where required
+# s3_content_md5 = false                                # true = Content-MD5 on DeleteObjects (the retention purge) and, under when_required, on uploads, like the S3 SDKs before 2025 (stores that want an MD5 there); not for S3 Express directory buckets
 
 # ---------------------------------------------------------------------------
 # Redis (Distributed Locks)

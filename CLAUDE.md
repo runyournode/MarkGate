@@ -78,7 +78,7 @@ _retention/index.sqlite  # Retention index (SQLite), written daily by one instan
 
 All config is environment-driven via `.env` and `.env_secret` (both loaded by pydantic-settings). See `docker/.env.example` for the full variable list. Key groups:
 - `CLIENT_API_KEY_V{version}` — per-version API keys for clients
-- `S3_*` — S3-compatible storage (tested with Garage)
+- `AWS_*` / `aws_*` — S3 endpoint, credentials, region and checksum modes, under their standard AWS names (unset: botocore's own resolution); `S3_*` / `s3_*` — MarkGate's own S3 settings (bucket, `s3_content_md5`…). Tested with Garage
 - `REDIS_*` — Redis/Valkey connection and lock timeouts
 - `UPSTREAM_V{version}_URL` / `UPSTREAM_V{version}_API_KEY` — backend routing
 

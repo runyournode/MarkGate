@@ -273,7 +273,7 @@ Configuration lives in `docker/mounts_config/markgate/config/`:
 |---------------------|-----------------------------------------------------------|
 | `backend_config.toml` | Backend declarations (URLs, API keys via `${VAR}`)      |
 | `server_config.toml`  | Infrastructure settings (S3, Redis, logging, timeouts)  |
-| `.env.secret`         | Secrets (S3 credentials, API keys) — never committed    |
+| `.env.secret`         | Secrets (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, API keys) — never committed |
 
 ### Configuration reference
 
@@ -297,14 +297,30 @@ even when published as `9443:8081`): which host interfaces reach it is set by th
 
 **S3 cache** (any S3-compatible storage, tested with [Garage](https://garagehq.deuxfleurs.fr/)):
 
+Keys with a standard AWS name keep it — the same environment variable as every AWS tool. Unset,
+they aren't passed to botocore, which resolves them as usual: `AWS_*` environment variables,
+`~/.aws` files, IAM role, its own defaults.
+
 | Variable / key                    | Default                 | Description                             |
 |-----------------------------------|-------------------------|-----------------------------------------|
-| `s3_endpoint`                     | `http://localhost:3900` | S3 endpoint URL                         |
-| `s3_access_key` / `s3_secret_key` | —                       | Credentials — set in `.env_secret`      |
+| `aws_endpoint_url_s3`             | botocore's              | S3 endpoint URL, e.g. `http://garage:3900` |
+| `aws_access_key_id` / `aws_secret_access_key` | botocore's  | Credentials — set in `.env_secret`      |
+| `aws_default_region`              | botocore's              | Region (Garage: its `s3_region`, e.g. `garage`) |
+| `aws_request_checksum_calculation` | `when_supported` (botocore's) | `when_required`: no checksum on uploads — hence no aws-chunked upload over HTTPS, which stores predating it reject, or keep in the object (see below) |
+| `aws_response_checksum_validation` | `when_supported` (botocore's) | `when_required`: response checksums checked only where required |
+| `s3_content_md5`                  | `false`                 | Add a Content-MD5 like the S3 SDKs before 2025: on DeleteObjects (the retention purge) and, under `when_required`, on uploads. For stores that want one there; not for S3 Express directory buckets |
 | `s3_bucket`                       | `markgate-cache`        | Bucket name                             |
 | `s3_cache_enabled`                | `true`                  | Set `false` to disable caching entirely |
 | `s3_image_concurrency`            | `16`                    | Images of one document transferred to / from S3 in parallel |
 | `s3_max_pool_connections`         | `64`                    | S3 client connection pool, shared by all requests |
+
+**S3 compatibility check**: at startup, MarkGate writes an object under `_markgate/probe/`,
+reads it back and deletes it with DeleteObjects (the call of the retention purge). A store that
+refuses one of these calls (4xx, 501) or alters the object makes the startup fail, with the
+setting to change — e.g. a Scality 8.x over HTTPS keeps the aws-chunked encoding of uploads in the
+objects (`aws_request_checksum_calculation = "when_required"`) and answers BadDigest to a
+DeleteObjects without Content-MD5 (`s3_content_md5 = true`). A store that can't be reached only
+logs a warning, as before (cache bypassed until it recovers).
 
 **Redis / Valkey**:
 
@@ -489,6 +505,7 @@ on a filled cache needs nothing else.
 │           ├── 📄 _images_names.txt # Images of this processing, as written in content.md (internal)
 │           ├── 📄 _metadata.json    # Older versions only (hits now go to the retention index)
 │           └── 📂 images/           # Images of backends without content-named images
+├── 📂 _markgate/probe/             # Startup compatibility check: one object per start, deleted at once
 ├── 📂 _retention/
 │   ├── 📄 index.sqlite              # Retention index (see Cache retention), written daily
 │   └── 📂 backup/                   # index-YYYY-MM-DD.sqlite, the two latest

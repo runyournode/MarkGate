@@ -25,6 +25,7 @@ import asyncio  # noqa: E402
 from datetime import UTC, datetime, timedelta  # noqa: E402
 from email.utils import format_datetime  # noqa: E402
 from contextlib import asynccontextmanager  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
 
 import pytest  # noqa: E402
 from botocore.exceptions import ClientError  # noqa: E402
@@ -53,6 +54,9 @@ class FakeS3Client:
         self.page_size = 1000
         self.clock_offset_s = 0.0
         """The S3 server clock's offset from ours (HeadBucket's Date header)."""
+        self.meta = SimpleNamespace(
+            config=SimpleNamespace(request_checksum_calculation="when_supported")
+        )
 
     @asynccontextmanager
     async def _call(self):
@@ -121,6 +125,13 @@ class FakeS3Client:
                 if self.objects.pop(item["Key"], None) is not None:
                     self.deleted.append(item["Key"])
                 self.mtimes.pop(item["Key"], None)
+            return {}
+
+    async def delete_object(self, Bucket, Key):
+        async with self._call():
+            if self.objects.pop(Key, None) is not None:
+                self.deleted.append(Key)
+            self.mtimes.pop(Key, None)
             return {}
 
     async def get_object(self, Bucket, Key):

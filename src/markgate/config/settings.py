@@ -1,10 +1,10 @@
 import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Optional, Self
+from typing import Literal, Optional, Self
 
 from dotenv import load_dotenv
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -47,12 +47,34 @@ class Settings(BaseSettings):
     log_max_bytes: int = 10 * 1024 * 1024  # 10 MB
     log_backup_count: int = 5
 
-    # S3 Cache Storage
-    s3_endpoint: str = "http://localhost:3900"
-    s3_access_key: str = ""  # Secret — set in .env_secret
-    s3_secret_key: str = ""  # Secret — set in .env_secret
+    # S3 Cache Storage. Settings with a standard AWS name keep it (same environment variable as
+    # every AWS tool, e.g. AWS_ACCESS_KEY_ID); unset (None), they aren't passed to botocore,
+    # which then resolves them as usual: AWS_* environment variables, ~/.aws files, IAM role.
+    aws_endpoint_url_s3: str | None = None
+    """S3 endpoint URL, e.g. http://garage:3900. None = botocore's (AWS_ENDPOINT_URL, AWS)."""
+    aws_access_key_id: str | None = None  # Secret — set in .env_secret
+    aws_secret_access_key: str | None = None  # Secret — set in .env_secret
+    aws_default_region: str | None = None
+    """Region (Garage: its `s3_region`, e.g. "garage"). None = botocore's."""
+    aws_request_checksum_calculation: (
+        Literal["when_supported", "when_required"] | None
+    ) = None
+    """when_supported (botocore's default): a CRC32 on every upload — sent as an aws-chunked
+    trailer over HTTPS, which S3-compatible stores that predate it may reject, or worse store
+    as is (the startup check refuses to start then). when_required: a checksum only where S3
+    requires one."""
+    aws_response_checksum_validation: (
+        Literal["when_supported", "when_required"] | None
+    ) = None
+    """when_supported (botocore's default): check the checksums S3 returns. when_required:
+    only where required."""
+    s3_content_md5: bool = False
+    """Add a Content-MD5 like the S3 SDKs before 2025: on the operations S3 requires a
+    checksum for (DeleteObjects: the retention purge) and on uploads sent without checksum
+    (aws_request_checksum_calculation = when_required). For S3-compatible stores that predate
+    the flexible checksums and want an MD5 there (e.g. Scality 8.x); not for S3 Express
+    directory buckets (no MD5). False = botocore unchanged."""
     s3_bucket: str = "markgate-cache"
-    s3_region: str = "garage"
 
     # Redis (Distributed Locks)
     redis_host: str = "localhost"
@@ -175,6 +197,20 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    @field_validator(
+        "aws_endpoint_url_s3",
+        "aws_access_key_id",
+        "aws_secret_access_key",
+        "aws_default_region",
+        mode="before",
+    )
+    @classmethod
+    def _empty_is_unset(cls, value: object) -> object:
+        """AWS_DEFAULT_REGION= (empty) in an env file means unset. Not for the checksum modes:
+        botocore reads AWS_REQUEST_CHECKSUM_CALCULATION itself when the setting is unset, and
+        fails on an empty one — refused here instead, with the accepted values."""
+        return None if value == "" else value
 
     @model_validator(mode="after")
     def _distinct_ports(self) -> Self:
