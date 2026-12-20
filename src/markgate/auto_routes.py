@@ -18,6 +18,7 @@ Starlette matches routes by path shape in registration order, so api.router's
 "auto" isn't a Version) and reject it before this module's route is ever tried.
 """
 
+import logging
 from pathlib import Path
 from typing import Annotated, NamedTuple
 
@@ -46,6 +47,8 @@ from routing import (
 from schemas import ExternalDocumentRequestHeaders, ProcessedDocumentOut, ProxyOutput
 from security import verify_api_key_auto
 
+logger = logging.getLogger("markgate")
+
 
 class AutoResolution(NamedTuple):
     """resolve_auto_selection()'s result: the selector's decision plus the request data it was
@@ -69,7 +72,10 @@ def build_router() -> APIRouter | None:
         return None
 
     select_fn = load_selector()
-    router = APIRouter()
+    # The key is checked before anything else: as a router dependency, it is solved before the
+    # route's own parameters, hence before resolve_auto_selection — an unauthenticated upload
+    # never reaches the size check nor the selector.
+    router = APIRouter(dependencies=[Depends(verify_api_key_auto)])
 
     async def resolve_auto_selection(
         headers_data: Annotated[ExternalDocumentRequestHeaders, Header()],
@@ -95,7 +101,15 @@ def build_router() -> APIRouter | None:
         try:
             selection = await select_fn(ctx)
         except NoSuitableBackendError as e:
-            raise HTTPException(status_code=422, detail=str(e))
+            raise HTTPException(status_code=422, detail=str(e)) from e
+        except Exception as e:
+            # the selector's own code failed (e.g. it picked a Version backend_config.toml
+            # doesn't declare): a server-side error, logged with its traceback
+            logger.exception(f"AUTO | selector failed | File: {headers_data.filename}")
+            detail = "Auto backend selection failed."
+            if settings.verbose_errors:
+                detail += f" {e!r}"
+            raise HTTPException(status_code=500, detail=detail) from e
         return AutoResolution(selection, headers_data, file_content)
 
     @router.put("/md/auto/process", response_model=ProxyOutput)

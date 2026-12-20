@@ -212,6 +212,37 @@ class TestAutoRoutesEnabled:
         resp = self._upload(client)
         assert resp.status_code == 403
 
+    def _router_with_selector(self, tmp_path, monkeypatch, body: str):
+        selector_file = tmp_path / "selector.py"
+        selector_file.write_text(f"async def select(ctx):\n    {body}\n")
+        monkeypatch.setattr(settings, "auto_selector_path", str(selector_file))
+        client = TestClient(FastAPI())
+        client.app.include_router(auto_routes.build_router())
+        return client
+
+    def test_the_key_is_checked_before_the_selector_and_the_size(
+        self, enabled_router, tmp_path, monkeypatch
+    ):
+        """An unauthenticated upload reaches neither the size check nor the selector."""
+        client = self._router_with_selector(
+            tmp_path, monkeypatch, "raise AssertionError('select() ran without a key')"
+        )
+        monkeypatch.setattr(settings, "max_upload_size_bytes", 3)
+        for headers in ({}, {"Authorization": "Bearer wrong"}):
+            resp = self._upload(client, content=b"way too big", headers=headers)
+            assert resp.status_code == 403
+
+    def test_a_failing_selector_is_a_clear_500(
+        self, enabled_router, tmp_path, monkeypatch
+    ):
+        """E.g. a selector picking a Version that backend_config.toml doesn't declare."""
+        client = self._router_with_selector(
+            tmp_path, monkeypatch, "raise ValueError(\"'gone' is not a valid Version\")"
+        )
+        resp = self._upload(client, headers={"Authorization": "Bearer secret"})
+        assert resp.status_code == 500
+        assert resp.json()["detail"].startswith("Auto backend selection failed.")
+
     def test_wrong_api_key_is_rejected(self, enabled_router):
         client = TestClient(FastAPI())
         client.app.include_router(enabled_router)
