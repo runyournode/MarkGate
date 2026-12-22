@@ -273,6 +273,28 @@ def test_cited_by_view_file(owui, searches):
     assert result["status"] == "ok" and searches == []
 
 
+# What open-webui 0.14.3 appends to its builtin tools' results (utils/middleware.py), as seen in a
+# real chat: the citation instructions after the JSON, markers before the paragraphs.
+CITATION_INSTRUCTIONS = (
+    "\n\nAnswer the user's message using the sources inside <context> below. They were retrieved "
+    "automatically for this conversation and may be incomplete or irrelevant.\n\nCite a source "
+    'where a statement rests on it, using its id in square brackets: "[1]".'
+)
+
+
+def test_cited_by_view_file_as_open_webui_0_14_3_passes_it(owui, searches):
+    cited_setup(owui)
+    view = {
+        "id": F(2),
+        "filename": "manual.pdf",
+        "knowledge_id": "kb1",
+        "content": f"[1#1] <!-- markgate: x -->\n\n[1#3] <figure>\n{link(IMG[1])}\n</figure>",
+    }
+    text = json.dumps(view) + CITATION_INSTRUCTIONS
+    result, _ = call([IMG[1]], messages=[tool_result(text)])
+    assert result["status"] == "ok" and searches == []
+
+
 def test_cited_by_grep(owui, searches):
     cited_setup(owui)
     lines = f"{F(1)}  other.pdf:3: no image here\n{F(2)}  manual.pdf:12: {link(IMG[1])}"

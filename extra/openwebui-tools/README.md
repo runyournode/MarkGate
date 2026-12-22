@@ -199,6 +199,9 @@ purged.
 | Filter | `priority` | 0 | filter order |
 | Purge | `retention_days` | 30 | age from which `purge` deletes |
 
+**Logs.** Each call logs, at INFO, the step that found each image (`named`, `cited`,
+`conversation` or `knowledge`) and the images missing, unresolved or unavailable.
+
 ## Known limits
 
 - **One copy per load.** Open WebUI creates a file for every image a tool returns. The same image
@@ -233,7 +236,9 @@ These files rely on Open WebUI internals, which may change:
 - the builtin tools that give the model the file ids, and the format of their results read by step
   2 (`_citations`): `query_knowledge_files` / `query_chat_files` (JSON chunks with `file_id`),
   `view_file` (JSON with `id` and `content`), `grep_knowledge_files` / `grep_chat_files`
-  (`<file id>  <filename>:<line>: <text>` lines).
+  (`<file id>  <filename>:<line>: <text>` lines). Open WebUI 0.14.3 appends its citation
+  instructions after these results and puts `[1#3]` markers before the paragraphs: the tool reads
+  the JSON value a result starts with, whatever follows.
 
 Quick check after the upgrade:
 

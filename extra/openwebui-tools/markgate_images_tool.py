@@ -286,6 +286,7 @@ class Tools:
         found: dict[str, dict] = {}
         unavailable: set[str] = set()  # MarkGate did not answer
         referenced: set[str] = set()  # a source document is known
+        found_by: dict[str, str] = {}  # image id -> the step that found it (logged)
         try:
             async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=self.valves.timeout_s)
@@ -324,6 +325,7 @@ class Tools:
                             )
                     referenced.update(i for i, a in attempts.items() if a)
                     await self._fetch(session, attempts, found, unavailable)
+                    found_by.update({i: step for i in found if i not in found_by})
         except _ConfigError as e:
             await emit("Images tool misconfigured", done=True)
             return _final("config_error", str(e))
@@ -334,6 +336,15 @@ class Tools:
         missing = [i for i in rest if i in referenced and i not in unavailable]
         unresolved = [i for i in rest if i not in referenced]
         down = [i for i in rest if i in unavailable]
+        log.info(
+            "MarkGate images: %d loaded %s, missing %s, unresolved %s, unavailable %s (%.2fs)",
+            len(images),
+            {i: found_by[i] for i in wanted if i in found},
+            missing,
+            unresolved,
+            down,
+            time.monotonic() - started,
+        )
         await emit(
             f"{len(images)} image(s) loaded"
             + (f", {len(rest)} unavailable" if rest else "")
@@ -568,6 +579,10 @@ def _citations(messages: list | None, image_ids: Any) -> dict[str, list[str]]:
     - view_file: a JSON object {"id": ..., "filename": ..., "content": ..., ...};
     - grep_knowledge_files, grep_chat_files: text, one match per line,
       "<file id>  <filename>:<line number>: <line>".
+    Open WebUI 0.14.3 appends its citation instructions after the JSON of these results
+    ("\n\nAnswer the user's message using the sources inside <context>...") and prefixes the
+    paragraphs of a file's text with markers ("[1#3] "): the JSON value the result starts with is
+    read, whatever follows it.
     That is: a JSON object with a file id ("file_id", or "id" next to "content") whose text cites
     the image, or a line starting with a file id that cites it. Anything else (another format, a
     tool of another kind) is still found by step 3 (_message_file_ids)."""
@@ -586,10 +601,7 @@ def _citations(messages: list | None, image_ids: Any) -> dict[str, list[str]]:
         text = _flatten(message.get("content"))
         if not any(f"imgs/{i}" in text for i in image_ids):
             continue
-        try:
-            data = json.loads(text)
-        except ValueError:
-            data = None
+        data = _leading_json(text)
         if isinstance(data, (dict, list)):
             for obj in _objects(data):
                 file_id = obj.get("file_id")
@@ -603,6 +615,18 @@ def _citations(messages: list | None, image_ids: Any) -> dict[str, list[str]]:
                 if m:
                     cite(line, m[1])
     return {image_id: list(files) for image_id, files in cited.items()}
+
+
+def _leading_json(text: str) -> Any:
+    """The JSON value a text starts with (leading spaces allowed), whatever follows it; None if
+    it does not start with a JSON object or array."""
+    start = len(text) - len(text.lstrip())
+    if text[start : start + 1] not in ("{", "["):
+        return None
+    try:
+        return json.JSONDecoder().raw_decode(text, start)[0]
+    except ValueError:
+        return None
 
 
 def _objects(value: Any) -> Iterator[dict]:
