@@ -1,7 +1,7 @@
 """
 title: MarkGate Images
 author: runyournode
-version: 0.11.0
+version: 0.12.0
 license: Apache-2.0
 required_open_webui_version: 0.14.0
 description: Lets a vision model look at the images referenced in documents converted by MarkGate (imgs/<id>.<ext>), fetched from MarkGate's cache through POST /images, then tells it how to show them to the user if needed (links completed by the MarkGate Images filter).
@@ -14,18 +14,33 @@ description: Lets a vision model look at the images referenced in documents conv
 # cache, given the sha256 of the source document and the backend ("engine") that converted it.
 #
 # The model passes the image names as written in the text, and the open-webui ids of the files it
-# read them in (`file_ids`, given by query_knowledge_files, view_file and grep_knowledge_files).
-# The source document of each image is looked for, in order, until MarkGate returns the image:
-#   1. "named": among `file_ids` (primary key lookups: the cost does not depend on the corpus);
-#   2. "conversation": among the attached files and the file ids seen in the messages of earlier
-#      turns (same cost);
-#   3. "knowledge": among every file of the conversation's knowledge bases. Linear in their size,
-#      so bounded by the `search_timeout_s` valve, and a fruitless search is not repeated for
-#      10 minutes.
-# The database checks which texts reference the image and returns only file ids: no document text
-# is ever loaded into open-webui. A file then gives its sha256 candidates: the MarkGate header at
-# the top of its Markdown ("<!-- markgate: source_sha256=... extraction_engine=... -->") and the
-# sha256 open-webui computed at upload (file.meta.file_hash).
+# read them in (`file_ids`). For each image, the tool finds the file it was read in, then asks
+# MarkGate with that file's sha256 candidates: the MarkGate header at the top of its Markdown
+# ("<!-- markgate: source_sha256=... extraction_engine=... -->", exact) and the sha256 open-webui
+# computed at upload (file.meta.file_hash, engine unknown: the `engines` valve is tried).
+#
+# Finding the file an image was read in, step by step, each step only for the images still not
+# found (see get_document_images):
+#   1. "named": the `file_ids` the model gave. The only source for this very turn: open-webui
+#      passes a tool the messages of earlier turns only, not the results of the tools the model
+#      called just before in the same answer. The database tells which of them cite which image.
+#   2. "cited": exact citations in the results of open-webui's builtin tools in earlier turns: the
+#      image name and the id of the file it comes from in the same search result, file view or
+#      grep line (see _citations). No search needed.
+#   3. "conversation": the files attached to the chat, and every file id written in an earlier
+#      message that mentions the image (any format: the safety net when 2 does not recognize a
+#      result). The database tells which of them cite the image.
+#   4. "knowledge": every file of the knowledge bases this chat may use. Linear in their size, so
+#      bounded by the `search_timeout_s` valve (PostgreSQL), and a fruitless search is not repeated
+#      for 10 minutes.
+# The database searches the stored texts and returns file ids only: no document text is loaded
+# into open-webui (see _search).
+#
+# Access control: the same as open-webui's builtin file tools (view_file, query_chat_files...),
+# by calling the very functions they use (see "Open WebUI coupling"). A file is used only if the
+# user may read it, whatever told the tool about it (the model, the chat's attachments, a message);
+# a knowledge base is searched only if the user may read it. `__files__` (the chat's attachments)
+# comes from the client's request: it is never trusted as such.
 #
 # The images are returned as data URIs, the only way for a Python tool to return an image:
 # open-webui stores each one as a file of its own ("generated-image.<ext>") and hands them to the
@@ -37,13 +52,32 @@ description: Lets a vision model look at the images referenced in documents conv
 # Setup: Valves -> markgate_base_url + api_key (MarkGate's CLIENT_API_KEY_IMAGES). Enable the tool
 # on the model, and the MarkGate Images filter; keep function calling "Native" (default) and the
 # Vision capability on.
+#
+# Open WebUI coupling (checked on open-webui 0.14.0 and 0.14.3)
+# -------------------------------------------------------------
+# Everything this tool takes from open-webui's internals is in the functions named _owui_* and in
+# _citations; check them when upgrading open-webui:
+# - access rules: open_webui.tools.builtin._has_read_access_to_file (files),
+#   open_webui.models.knowledge.Knowledges.check_access_by_user_id (knowledge bases, plus the admin
+#   role, as query_knowledge_files does), open_webui.utils.tools.get_attached_knowledge (the
+#   knowledge of the model, the folder and the chat that the builtin tools see);
+# - tables (read only): file (id, user_id, filename, meta, data with the Markdown in
+#   data["content"], a `json` column: searched as text, see _search), knowledge_file (knowledge_id,
+#   file_id); sessions from open_webui.internal.db.get_async_db_context;
+# - the arguments open-webui gives a tool: __user__, __files__, __metadata__ (chat_id,
+#   folder_knowledge, files), __model__, __messages__ (OpenAI-style, earlier turns only);
+# - the formats of the builtin tools' results read by _citations (tools/builtin.py);
+# - open_webui.utils.chat_id.is_saved_chat_id (whether an image can be shown).
+# Any of these failing makes the tool refuse rather than guess: no file is readable, no knowledge
+# base is searched, and the error is logged.
 
 import asyncio
 import base64
+import json
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from typing import Any, Literal, NamedTuple
 
 import aiohttp
@@ -59,11 +93,13 @@ _HEADER_RE = re.compile(
 _IMAGE_ID_RE = re.compile(
     r"^(?:.*/)?(?P<id>[0-9a-f]{16})(?:\.(?P<ext>[a-z0-9]{2,5}))?$"
 )
-_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_UUID_RE = re.compile(_UUID)
+_UUID_ONLY_RE = re.compile(rf"^{_UUID}$")
 _HEADER_SCAN_CHARS = 4096
 _MAX_NAMED_FILES = 50
-# File ids cited in the chat: each is a primary-key lookup, then its text is scanned (within
-# search_timeout_s on PostgreSQL); only the messages that mention a requested image count.
+# File ids written in earlier messages (step 3): each is a primary-key lookup, then its text is
+# searched; only the messages that mention a requested image count, the newest first.
 _MAX_MESSAGE_FILE_IDS = 500
 _NEGATIVE_TTL_S = 600.0
 
@@ -77,13 +113,14 @@ _DEFAULT_EXTENSIONS = ("jpg", "png")
 
 
 class _FileRow(NamedTuple):
-    """What the tool reads of an open-webui file: never its whole text."""
+    """What the tool reads of an open-webui file: never its whole text. `id` and `user_id` are
+    the attributes open-webui's access check reads (_owui_can_read)."""
 
     id: str
     user_id: str | None
     filename: str | None
     meta: dict | None
-    head: str  # first _HEADER_SCAN_CHARS characters of the stored Markdown
+    head: str  # the stored JSON text from its "content" key, _HEADER_SCAN_CHARS characters
 
 
 class _Attempt(NamedTuple):
@@ -100,7 +137,9 @@ class _ConfigError(Exception):
 
 
 class _NegativeCache:
-    """Keys known to lead nowhere, for _NEGATIVE_TTL_S: stops the model from asking in a loop."""
+    """Keys known to lead nowhere, for _NEGATIVE_TTL_S: stops the model from asking in a loop.
+    Lives as long as the open-webui process (the tool instance is cached between calls until its
+    code changes), one per process."""
 
     def __init__(self):
         self._at: dict[tuple, float] = {}
@@ -152,8 +191,8 @@ class Tools:
         search_timeout_s: float = Field(
             default=2.0,
             gt=0,
-            description="Max duration (s) of the last-resort search in the knowledge bases, when "
-            "the model gave no usable file id (PostgreSQL).",
+            description="Max duration (s) of each search in the stored texts (PostgreSQL); "
+            "mostly the last-resort search in the knowledge bases.",
         )
         timeout_s: float = Field(
             default=30.0, gt=0, description="MarkGate timeout (s)."
@@ -162,7 +201,7 @@ class Tools:
             default=True, description="Verify MarkGate's TLS certificate."
         )
 
-    # Class-level: open-webui caches the tool module, so these survive across calls.
+    # Class-level: open-webui caches the tool instance, so these survive across calls.
     _missing = _NegativeCache()  # (sha256, engine, image id) MarkGate does not have
     _not_referenced = _NegativeCache()  # (knowledge base ids, image id)
 
@@ -190,6 +229,7 @@ class Tools:
         """
         started = time.monotonic()
         emit = _Emitter(__event_emitter__)
+        user = __user__ or {}
 
         if not self.valves.api_key or not self.valves.markgate_base_url:
             return _final(
@@ -217,21 +257,32 @@ class Tools:
                 '("imgs/<id>.jpg", 16 hexadecimal characters); never invent one.',
                 invalid=invalid,
             )
-        named = [f.strip().lower() for f in _as_list(file_ids) if f.strip()]
-
-        # 2. Look for the source document of each image, one scope after the other, only for the
-        #    images still not found.
-        await emit(f"Loading {len(wanted)} image(s)…")
-        attached, knowledge_ids = _scope(__files__, __metadata__, __model__)
-        scopes: list[tuple[str, list[str]]] = [
-            ("named", named[:_MAX_NAMED_FILES]),
-            ("conversation", [*attached, *_message_file_ids(__messages__, wanted)]),
-            ("knowledge", []),
+        named = [
+            f.strip().lower()
+            for f in _as_list(file_ids)
+            if _UUID_ONLY_RE.match(f.strip().lower())
         ]
-        access = _Access(attached, knowledge_ids, __user__ or {})
+
+        # 2. What this chat may use, by open-webui's own rules.
+        await emit(f"Loading {len(wanted)} image(s)…")
+        knowledge = await _owui_attached_knowledge(__model__, __metadata__, user)
+        knowledge_ids = await _owui_readable_knowledge_ids(
+            [item["id"] for item in knowledge if item.get("type") == "collection"]
+            + _items(__files__, "collection"),
+            user,
+        )
+        model_files = [item["id"] for item in knowledge if item.get("type") == "file"]
+        access = _Access(user, knowledge)
         self._missing.expire()
         self._not_referenced.expire()
 
+        # 3. Look for the file each image was read in, one step after the other, only for the
+        #    images still not found (see "How it works").
+        cited = _citations(__messages__, wanted)
+        conversation = [
+            *_items(__files__, "file"),
+            *_message_file_ids(__messages__, wanted),
+        ]
         found: dict[str, dict] = {}
         unavailable: set[str] = set()  # MarkGate did not answer
         referenced: set[str] = set()  # a source document is known
@@ -239,30 +290,34 @@ class Tools:
             async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=self.valves.timeout_s)
             ) as session:
-                for scope, candidates in scopes:
+                for step in ("named", "cited", "conversation", "knowledge"):
                     pending = [
                         i for i in wanted if i not in found and i not in unavailable
                     ]
                     if not pending:
                         break
-                    if scope == "knowledge":
-                        hits = await self._search_knowledge(knowledge_ids, pending)
+                    if step == "named":
+                        hits = await self._search(named[:_MAX_NAMED_FILES], [], pending)
+                    elif step == "cited":
+                        hits = {
+                            i: cited[i][: self.valves.max_documents]
+                            for i in pending
+                            if i in cited
+                        }
+                    elif step == "conversation":
+                        hits = await self._search(conversation, [], pending)
                     else:
-                        hits = await _search(
-                            list(dict.fromkeys(candidates)),
-                            [],
-                            pending,
-                            self.valves.max_documents,
-                            timeout_s=self.valves.search_timeout_s,
+                        hits = await self._search_knowledge(
+                            model_files, knowledge_ids, pending
                         )
-                    files = await _read_files({f for ids in hits.values() for f in ids})
+                    files = await _owui_read_files(
+                        {f for ids in hits.values() for f in ids}
+                    )
                     attempts: dict[str, list[_Attempt]] = {}
                     for image_id, ids in hits.items():
                         for file_id in ids:
                             f = files.get(file_id)
-                            if f is None or not (
-                                scope == "knowledge" or await access.can_read(f)
-                            ):
+                            if f is None or not await access.can_read(f):
                                 continue
                             attempts.setdefault(image_id, []).extend(
                                 self._attempts(image_id, wanted[image_id], f)
@@ -273,7 +328,7 @@ class Tools:
             await emit("Images tool misconfigured", done=True)
             return _final("config_error", str(e))
 
-        # 3. Result, in the order of the request.
+        # 4. Result, in the order of the request.
         images = [found[i] for i in wanted if i in found]
         rest = [i for i in wanted if i not in found]
         missing = [i for i in rest if i in referenced and i not in unavailable]
@@ -285,9 +340,7 @@ class Tools:
             + f" ({time.monotonic() - started:.1f}s)",
             done=True,
         )
-        from open_webui.utils.chat_id import is_saved_chat_id
-
-        showable = is_saved_chat_id((__metadata__ or {}).get("chat_id"))
+        showable = _owui_is_saved_chat((__metadata__ or {}).get("chat_id"))
         return {
             "status": (
                 "ok"
@@ -319,22 +372,29 @@ class Tools:
     # Source documents
     # ------------------------------------------------------------------------------------------
 
-    async def _search_knowledge(
-        self, knowledge_ids: list[str], image_ids: list[str]
+    async def _search(
+        self, file_ids: list[str], knowledge_ids: list[str], image_ids: list[str]
     ) -> dict[str, list[str]]:
-        """The last resort: every file of the knowledge bases, within search_timeout_s."""
-        scope = tuple(sorted(knowledge_ids))
+        if not (file_ids or knowledge_ids):
+            return {}
+        return await _owui_search(
+            list(dict.fromkeys(file_ids)),
+            knowledge_ids,
+            image_ids,
+            self.valves.max_documents,
+            self.valves.search_timeout_s,
+        )
+
+    async def _search_knowledge(
+        self, model_files: list[str], knowledge_ids: list[str], image_ids: list[str]
+    ) -> dict[str, list[str]]:
+        """The last resort: every file of the knowledge this chat may use."""
+        scope = tuple(sorted({*model_files, *knowledge_ids}))
         image_ids = [i for i in image_ids if (scope, i) not in self._not_referenced]
         if not scope or not image_ids:
             return {}
         log.info("MarkGate images: searching the knowledge bases for %s", image_ids)
-        hits = await _search(
-            [],
-            knowledge_ids,
-            image_ids,
-            self.valves.max_documents,
-            timeout_s=self.valves.search_timeout_s,
-        )
+        hits = await self._search(model_files, knowledge_ids, image_ids)
         for image_id in image_ids:
             if not hits.get(image_id):
                 self._not_referenced.add((scope, image_id))
@@ -344,7 +404,7 @@ class Tools:
         """What to ask MarkGate for an image of a file: each sha256 candidate of the file, with
         the engine its header names, else every engine of the valve. The extension is the one the
         model gave (only names the engine accepts are sent), else the engine's usual ones."""
-        header = _HEADER_RE.search(f.head)
+        header = _header(f.head)
         file_hash = str((f.meta or {}).get("file_hash") or "").lower()
         sources: list[tuple[str, str | None]] = []
         if header:
@@ -472,7 +532,7 @@ class Tools:
 
 
 # ----------------------------------------------------------------------------------------------
-# Scope of the conversation
+# What the conversation says (no open-webui call)
 # ----------------------------------------------------------------------------------------------
 
 
@@ -483,41 +543,83 @@ def _as_list(value: Any) -> list[str]:
     return [str(v) for v in value or []]
 
 
-def _scope(
-    files: list | None, metadata: dict | None, model: dict | None
-) -> tuple[list[str], list[str]]:
-    """(file ids, knowledge base ids) of the conversation: attached files, folder knowledge,
-    model knowledge."""
-    file_ids: list[str] = []
-    knowledge_ids: list[str] = []
+def _items(files: list | None, kind: str) -> list[str]:
+    """Ids of the chat's attachments of one kind ("file" or "collection"), as the client sent them
+    (`__files__`): candidates only, every one goes through open-webui's access rules."""
+    ids: list[str] = []
+    for item in files or []:
+        if not isinstance(item, dict):
+            continue
+        item_kind = item.get("type") or ("file" if item.get("file") else None)
+        item_id = item.get("id") or (item.get("file") or {}).get("id")
+        if item_kind == kind and isinstance(item_id, str) and item_id:
+            ids.append(item_id)
+    return list(dict.fromkeys(ids))
 
-    def collect(items: Any) -> None:
-        for item in items or []:
-            if not isinstance(item, dict):
-                continue
-            kind = item.get("type")
-            if kind == "file" or (kind is None and item.get("file")):
-                file_id = item.get("id") or (item.get("file") or {}).get("id")
-                if file_id:
-                    file_ids.append(file_id)
-            elif kind == "collection" and item.get("id") and not item.get("legacy"):
-                knowledge_ids.append(item["id"])
-            if isinstance(item.get("files"), list):
-                collect(item["files"])
 
-    metadata = metadata or {}
-    collect(files)
-    collect(metadata.get("files"))
-    collect(metadata.get("folder_knowledge"))
-    collect(((model or {}).get("info") or {}).get("meta", {}).get("knowledge"))
-    return list(dict.fromkeys(file_ids)), list(dict.fromkeys(knowledge_ids))
+def _citations(messages: list | None, image_ids: Any) -> dict[str, list[str]]:
+    """{image id: ids of the files it was read in}, from the results of open-webui's builtin
+    tools in earlier turns, the newest first.
+
+    Formats of open-webui 0.14.0-0.14.3 (tools/builtin.py), read by shape rather than by tool
+    name, so that a renamed tool or an added field changes nothing:
+    - query_knowledge_files, query_chat_files: a JSON list of chunks
+      {"file_id": ..., "content": ..., "source": ..., ...};
+    - view_file: a JSON object {"id": ..., "filename": ..., "content": ..., ...};
+    - grep_knowledge_files, grep_chat_files: text, one match per line,
+      "<file id>  <filename>:<line number>: <line>".
+    That is: a JSON object with a file id ("file_id", or "id" next to "content") whose text cites
+    the image, or a line starting with a file id that cites it. Anything else (another format, a
+    tool of another kind) is still found by step 3 (_message_file_ids)."""
+    cited: dict[str, dict[str, None]] = {}
+
+    def cite(text: str, file_id: str | None) -> None:
+        if not file_id or not _UUID_ONLY_RE.match(file_id):
+            return
+        for image_id in image_ids:
+            if f"imgs/{image_id}" in text:
+                cited.setdefault(image_id, {})[file_id] = None
+
+    for message in reversed(messages or []):
+        if not isinstance(message, dict) or message.get("role") != "tool":
+            continue
+        text = _flatten(message.get("content"))
+        if not any(f"imgs/{i}" in text for i in image_ids):
+            continue
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
+        if isinstance(data, (dict, list)):
+            for obj in _objects(data):
+                file_id = obj.get("file_id")
+                if file_id is None and "content" in obj:
+                    file_id = obj.get("id")
+                if isinstance(file_id, str):
+                    cite(_flatten(obj), file_id.lower())
+        else:
+            for line in text.splitlines():
+                m = re.match(rf"\s*({_UUID})\s", line.lower())
+                if m:
+                    cite(line, m[1])
+    return {image_id: list(files) for image_id, files in cited.items()}
+
+
+def _objects(value: Any) -> Iterator[dict]:
+    """Every JSON object in a parsed JSON value, nested ones included."""
+    if isinstance(value, dict):
+        yield value
+        for v in value.values():
+            yield from _objects(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _objects(v)
 
 
 def _message_file_ids(messages: list | None, image_ids: Any) -> list[str]:
-    """UUIDs written in the messages that mention a requested image: file ids shown by tools such
-    as query_knowledge_files in earlier turns (open-webui does not pass a tool the results of the
-    current turn). UUIDs of other things match no file: harmless. Newest messages first: the
-    files of the latest answers are the likeliest sources, and are kept when there are too many."""
+    """UUIDs written in the messages that mention a requested image, the newest messages first
+    (the files of the latest answers are the likeliest sources, and are kept when there are too
+    many). Any format: the safety net of _citations. UUIDs of other things match no file."""
     ids: list[str] = []
     for message in reversed(messages or []):
         text = _flatten(message)
@@ -537,52 +639,112 @@ def _flatten(value: Any) -> str:
     return ""
 
 
-class _Access:
-    """A file named by the model is used only if it belongs to the conversation (attached, or in
-    one of its knowledge bases) or the user may read it in open-webui (its own access rules)."""
+def _header(head: str) -> re.Match | None:
+    """The MarkGate header at the top of a file's Markdown, from _FileRow.head: the stored JSON
+    text from its "content" key (`"content": "<!-- markgate: ...`). The header is plain ASCII
+    without quotes or backslashes: written as is in the JSON."""
+    start = re.match(r'"content"\s*:\s*"', head)
+    return _HEADER_RE.search(head, start.end()) if start else None
 
-    def __init__(self, attached: list[str], knowledge_ids: list[str], user: dict):
-        self._attached, self._knowledge_ids, self._user = attached, knowledge_ids, user
+
+class _Access:
+    """open-webui's read access to files, checked once per file and call."""
+
+    def __init__(self, user: dict, knowledge: list[dict]):
+        self._user, self._knowledge = user, knowledge
         self._known: dict[str, bool] = {}
 
     async def can_read(self, f: _FileRow) -> bool:
         if f.id not in self._known:
-            self._known[f.id] = await self._check(f)
+            self._known[f.id] = await _owui_can_read(f, self._user, self._knowledge)
             if not self._known[f.id]:
                 log.warning("MarkGate images: file %s not readable by the user", f.id)
         return self._known[f.id]
 
-    async def _check(self, f: _FileRow) -> bool:
-        user_id = self._user.get("id")
-        if (
-            f.id in self._attached
-            or (user_id and f.user_id == user_id)
-            or self._user.get("role") == "admin"
-        ):
-            return True
-        try:
-            from open_webui.models.knowledge import Knowledges
-            from open_webui.models.users import Users
-            from open_webui.utils.access_control.files import has_access_to_file
-
-            for knowledge_id in self._knowledge_ids:
-                if await Knowledges.has_file(knowledge_id, f.id):
-                    return True
-            u = await Users.get_user_by_id(user_id) if user_id else None
-            return bool(u) and await has_access_to_file(f.id, "read", u)
-        except Exception as e:  # noqa: BLE001  # open-webui internals changed: refused
-            log.warning("MarkGate images: access check failed for %s: %s", f.id, e)
-            return False
-
 
 # ----------------------------------------------------------------------------------------------
-# open-webui's database (read-only). Targeted queries rather than open-webui's models: those load
-# the whole text of every file they return (up to several MB each).
+# Open WebUI coupling: every use of open-webui's internals (see the header). Each one fails
+# closed: an error is logged, and nothing is granted.
 # ----------------------------------------------------------------------------------------------
 
 
-async def _read_files(file_ids: set[str]) -> dict[str, _FileRow]:
-    """Owner, name, meta and the first characters of the text of files, in one query."""
+async def _owui_attached_knowledge(
+    model: dict | None, metadata: dict | None, user: dict
+) -> list[dict]:
+    """The knowledge items ({"type": "collection" | "file" | "note", "id"}) open-webui's builtin
+    knowledge tools see in this chat: the model's, the folder's, and the chat's collections."""
+    try:
+        from open_webui.models.users import UserModel
+        from open_webui.utils.tools import get_attached_knowledge
+
+        return await get_attached_knowledge(
+            model or {}, metadata or {}, UserModel(**user)
+        )
+    except Exception:
+        log.exception("MarkGate images: attached knowledge unknown, none used")
+        return []
+
+
+async def _owui_readable_knowledge_ids(
+    knowledge_ids: list[str], user: dict
+) -> list[str]:
+    """The knowledge bases query_knowledge_files would search: the user is an admin, owns it, or
+    has a read grant on it."""
+    knowledge_ids = list(dict.fromkeys(knowledge_ids))
+    if not knowledge_ids or user.get("role") == "admin":
+        return knowledge_ids
+    try:
+        from open_webui.models.knowledge import Knowledges
+
+        return [
+            k
+            for k in knowledge_ids
+            if await Knowledges.check_access_by_user_id(
+                k, user.get("id"), permission="read"
+            )
+        ]
+    except Exception:
+        log.exception("MarkGate images: knowledge base access unknown, none searched")
+        return []
+
+
+async def _owui_can_read(f: _FileRow, user: dict, knowledge: list[dict]) -> bool:
+    """open-webui's builtin file tools' rule (view_file, query_chat_files...): the owner, an
+    admin, a file attached to the model, or open-webui's sharing rules (has_access_to_file:
+    knowledge bases, shared models, chats, channels...). The same as GET /api/v1/files/{id}, plus
+    the model's files."""
+    try:
+        from open_webui.tools.builtin import _has_read_access_to_file
+
+        return await _has_read_access_to_file(f, user, knowledge)
+    except Exception:
+        log.exception("MarkGate images: access check failed for %s, refused", f.id)
+        return False
+
+
+def _owui_is_saved_chat(chat_id: str | None) -> bool:
+    try:
+        from open_webui.utils.chat_id import is_saved_chat_id
+
+        return is_saved_chat_id(chat_id)
+    except Exception:
+        log.exception("MarkGate images: chat kind unknown")
+        return False
+
+
+def _raw_text(File: Any) -> Any:
+    """file.data as text, without parsing it: open-webui stores it in a `json` column (the JSON
+    text as written; TEXT in SQLite). Parsing it (data->>'content') costs about 9 times more than
+    searching the raw text (measured on PostgreSQL), for the same answer: the names searched
+    ("imgs/<16 hex>.") and the header are plain ASCII, without quotes or backslashes, so they
+    appear as is in the JSON (open-webui's JSONCodec escapes neither "/" nor non-ASCII)."""
+    from sqlalchemy import Text, cast
+
+    return cast(File.data, Text)
+
+
+async def _owui_read_files(file_ids: set[str]) -> dict[str, _FileRow]:
+    """Owner, name, meta and the beginning of the Markdown of files, in one query."""
     if not file_ids:
         return {}
     try:
@@ -590,30 +752,31 @@ async def _read_files(file_ids: set[str]) -> dict[str, _FileRow]:
         from open_webui.models.files import File
         from sqlalchemy import func, select
 
-        head = func.substr(File.data["content"].as_string(), 1, _HEADER_SCAN_CHARS)
-        stmt = select(File.id, File.user_id, File.filename, File.meta, head).where(
-            File.id.in_(file_ids)
-        )
         async with get_async_db_context() as db:
+            postgres = db.get_bind().dialect.name == "postgresql"
+            position = func.strpos if postgres else func.instr
+            raw = _raw_text(File)
+            head = func.substr(raw, position(raw, '"content"'), _HEADER_SCAN_CHARS)
+            stmt = select(File.id, File.user_id, File.filename, File.meta, head).where(
+                File.id.in_(file_ids)
+            )
             rows = (await db.execute(stmt)).all()
         return {r[0]: _FileRow(r[0], r[1], r[2], r[3], r[4] or "") for r in rows}
-    except Exception as e:  # noqa: BLE001  # open-webui's schema changed: nothing found
-        log.warning("MarkGate images: could not read files: %s", e)
+    except Exception:
+        log.exception("MarkGate images: could not read files")
         return {}
 
 
-async def _search(
+async def _owui_search(
     file_ids: list[str],
     knowledge_ids: list[str],
     image_ids: list[str],
     limit: int,
-    timeout_s: float | None = None,
+    timeout_s: float,
 ) -> dict[str, list[str]]:
     """{image id: ids of the files in scope whose stored text references it}, in the order of
-    `file_ids`, at most `limit` per image.
-
-    The scope is selected first, behind an `OFFSET 0` fence, so that the text is decoded once per
-    file in scope rather than once per condition on every file of the instance."""
+    `file_ids`, at most `limit` per image. One query: the database searches the texts and returns
+    ids and booleans only. Within `timeout_s` on PostgreSQL (statement_timeout); none in SQLite."""
     if not (file_ids or knowledge_ids):
         return {}
     try:
@@ -631,18 +794,25 @@ async def _search(
         async with get_async_db_context() as db:
             postgres = db.get_bind().dialect.name == "postgresql"
             position = func.strpos if postgres else func.instr
+            # the scope first, behind an OFFSET 0 fence: each text is read (and decompressed)
+            # once, not once per image
             files = (
-                select(File.id, File.data["content"].as_string().label("content"))
+                select(File.id, _raw_text(File).label("text"))
                 .where(or_(*scope))
                 .offset(0)
                 .subquery()
             )
-            refs = [position(files.c.content, f"imgs/{i}.") > 0 for i in image_ids]
-            stmt = select(files.c.id, *refs).where(or_(*refs))
-            stmt = stmt.limit(limit * len(image_ids))
-            if postgres and timeout_s:
+            refs = [position(files.c.text, f"imgs/{i}.") > 0 for i in image_ids]
+            stmt = (
+                select(files.c.id, *refs)
+                .where(or_(*refs))
+                .limit(limit * len(image_ids))
+            )
+            if postgres:
                 await db.execute(
-                    text(f"SET LOCAL statement_timeout = {int(timeout_s * 1000)}")
+                    text(
+                        f"SET LOCAL statement_timeout = {max(1, int(timeout_s * 1000))}"
+                    )
                 )
             rows = (await db.execute(stmt)).all()
     except Exception as e:  # noqa: BLE001  # timeout, or open-webui's schema changed

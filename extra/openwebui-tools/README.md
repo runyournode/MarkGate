@@ -7,7 +7,7 @@ and have their own uv project for local tests.
 
 | File | Open WebUI type | Version | Role |
 |---|---|---|---|
-| `markgate_images_tool.py` | Tool | 0.11.0 | Returns the images to the model and tells it how to show them |
+| `markgate_images_tool.py` | Tool | 0.12.0 | Returns the images to the model and tells it how to show them |
 | `markgate_images_filter.py` | Filter (global) | 0.2.1 | Turns the links the model writes into real images; guard |
 | `markgate_images_purge.py` | Pipe | 1.0.0 | Deletes old images |
 
@@ -55,24 +55,43 @@ user. An image can only be shown once it has been loaded in this chat.
 - `file_ids`: ids of the files these names were read in. One list, in any order: one call covers
   several documents.
 
-**Finding the source document.** MarkGate needs the sha256 of the original document. The tool
-looks for it step by step, and stops as soon as it has every image:
+**Finding the source document.** MarkGate needs the sha256 of the original document: the tool
+first finds the file each image was read in, step by step, and stops as soon as it has every
+image:
 
-| Step | Where | Measured cost | Depends on the corpus size? |
+| Step | Where | How | Depends on the corpus size? |
 |---|---|---|---|
-| 1 | the `file_ids` the model gave | 7 ms for 5 large documents | no |
-| 2 | files attached to the chat, or cited earlier in it | comparable to step 1 | no |
-| 3 | every knowledge base of the chat, folder or model | 118 ms for 987 files | yes, linear; capped at 2 s (PostgreSQL) |
+| 1. named | the `file_ids` the model gave | the database tells which of them cite which image | no (50 files at most) |
+| 2. cited | the builtin tools' results of earlier turns | exact: the image and its file id in the same search result, file view or grep line; no search | no |
+| 3. conversation | files attached to the chat, and every file id of an earlier message mentioning the image | the database tells which cite it (safety net for formats step 2 does not know) | no (500 ids at most, newest first) |
+| 4. knowledge | every file of the knowledge this chat may use | database search, capped at `search_timeout_s` (PostgreSQL) | yes, linear |
 
-The search runs in the database (one query per step, which returns file ids only): no document
-text is loaded into Open WebUI. A file then gives its sha256 candidates: the MarkGate header at
-the top of its Markdown (`<!-- markgate: source_sha256=… extraction_engine=… -->`, exact) and the
-sha256 Open WebUI computed at upload (`file.meta.file_hash`, engine unknown: the `engines` valve
-is tried), in the order of the `hash_priority` valve. A search that found nothing, and an image
+Step 1 is the only source for the current answer: Open WebUI passes a tool the messages of
+earlier turns only, not the results of the tools the model called just before in the same answer.
+Steps 2 and 3 cover the files read in earlier turns.
+
+The searches run in the database, on the stored JSON text (no parsing: about 9 times faster than
+extracting the Markdown first, for the same result), and return file ids only: no document text
+is loaded into Open WebUI. A file then gives its sha256 candidates: the MarkGate header at the top
+of its Markdown (`<!-- markgate: source_sha256=… extraction_engine=… -->`, exact) and the sha256
+Open WebUI computed at upload (`file.meta.file_hash`, engine unknown: the `engines` valve is
+tried), in the order of the `hash_priority` valve. A search that found nothing, and an image
 MarkGate does not have, are not tried again for 10 minutes (per Open WebUI process).
 
-**Access rights.** A file is used only if it belongs to the conversation (attached, or in one of
-its knowledge bases) or the user may read it in Open WebUI.
+**Access rights: Open WebUI's own.** The tool calls the functions Open WebUI's builtin tools use,
+whatever told it about a file (the model, the chat's attachments, a message):
+
+- a file is used only if the user may read it, by the rule of `view_file` and `query_chat_files`
+  (`_has_read_access_to_file`): the owner, an admin, a file attached to the model, or Open WebUI's
+  sharing rules (knowledge bases, shared models, chats, channels…) — the same answer as
+  `GET /api/v1/files/{id}`, which answers 404 to a leaked id the user may not read;
+- a knowledge base is searched only if the user may read it (admin, owner or read grant), as
+  `query_knowledge_files` does, among the knowledge Open WebUI attaches to the chat (model, folder,
+  chat: `get_attached_knowledge`).
+
+The chat's attachments (`__files__`) come from the client's request: they are candidates, never a
+grant. If one of these Open WebUI functions is missing or fails (after an upgrade), the tool
+refuses: no file is read, no knowledge base searched, and the error is logged.
 
 **Answers to the model**
 
@@ -189,8 +208,13 @@ purged.
   to the chat, the image keeps the name `generated-image.*` and is never purged.
 - **MarkGate retention**: when enabled, MarkGate may delete images of documents the knowledge
   bases still cite. Only a re-processing of the document brings them back.
-- **SQLite**: no time limit on the search in the knowledge bases (`statement_timeout` is
-  PostgreSQL's).
+- **SQLite**: no time limit on the searches (`statement_timeout` is PostgreSQL's).
+- **Same answer**: an image read by the model just before in the same answer is found only through
+  the `file_ids` it passes (Open WebUI does not give a tool the current turn's tool results).
+- **sha256 as a key**: MarkGate serves the images of a document to whoever gives its sha256. A user
+  who uploads a Markdown file whose header names the sha256 of another document (one they may not
+  read) gets its images, if they know that sha256 and the image names: knowing the sha256 of a
+  document means having had it.
 
 ## Before upgrading Open WebUI
 
@@ -199,11 +223,17 @@ These files rely on Open WebUI internals, which may change:
 - the filter hooks `inlet`, `request`, `stream` and `outlet`;
 - tool images stored as `generated-image.<ext>`, with their sha256 in `file.meta.file_hash` and a
   row in the `chat_file` table; an image file that cannot be loaded left as its URL in the request;
-- the tables `file`, `chat_file` and `knowledge_file`, and the functions
-  `Files.update_file_name_by_id`, `Knowledges.has_file`, `Users.get_user_by_id`,
-  `has_access_to_file`, `is_saved_chat_id` and `delete_file_by_id`;
-- the builtin tools that give the model the file ids: `query_knowledge_files`, `view_file`,
-  `grep_knowledge_files`.
+- the tables `file` (`data` a `json` column holding the Markdown in `data["content"]`), `chat_file`
+  and `knowledge_file`;
+- the tool's access rules: `open_webui.tools.builtin._has_read_access_to_file`,
+  `Knowledges.check_access_by_user_id`, `open_webui.utils.tools.get_attached_knowledge`
+  (all in the `_owui_*` functions of the tool);
+- the filter's and purge's functions: `Files.update_file_name_by_id`, `Users.get_user_by_id`,
+  `is_saved_chat_id` and `delete_file_by_id`;
+- the builtin tools that give the model the file ids, and the format of their results read by step
+  2 (`_citations`): `query_knowledge_files` / `query_chat_files` (JSON chunks with `file_id`),
+  `view_file` (JSON with `id` and `content`), `grep_knowledge_files` / `grep_chat_files`
+  (`<file id>  <filename>:<line>: <text>` lines).
 
 Quick check after the upgrade:
 
