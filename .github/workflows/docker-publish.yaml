@@ -7,6 +7,17 @@ on:
       - dev
     tags:
       - "v*.*.*"
+    # Files that never reach the image (build would be useless)
+    paths-ignore:
+      - "extra/**"
+      - "tests/**"
+      - "docker/**"
+      - "scripts/**"
+      - "schemas/**"
+      - "*.md"
+      - "LICENSE"
+      - ".gitignore"
+      - ".github/workflows/pypi-publish.yaml"
   workflow_dispatch:
 
 env:
