@@ -62,7 +62,9 @@ _IMAGE_ID_RE = re.compile(
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _HEADER_SCAN_CHARS = 4096
 _MAX_NAMED_FILES = 50
-_MAX_MESSAGE_FILE_IDS = 100
+# File ids cited in the chat: each is a primary-key lookup, then its text is scanned (within
+# search_timeout_s on PostgreSQL); only the messages that mention a requested image count.
+_MAX_MESSAGE_FILE_IDS = 500
 _NEGATIVE_TTL_S = 600.0
 
 # Image extensions each MarkGate engine accepts in POST /images (a single invalid name fails the
@@ -251,6 +253,7 @@ class Tools:
                             [],
                             pending,
                             self.valves.max_documents,
+                            timeout_s=self.valves.search_timeout_s,
                         )
                     files = await _read_files({f for ids in hits.values() for f in ids})
                     attempts: dict[str, list[_Attempt]] = {}
@@ -513,9 +516,10 @@ def _scope(
 def _message_file_ids(messages: list | None, image_ids: Any) -> list[str]:
     """UUIDs written in the messages that mention a requested image: file ids shown by tools such
     as query_knowledge_files in earlier turns (open-webui does not pass a tool the results of the
-    current turn). UUIDs of other things match no file: harmless."""
+    current turn). UUIDs of other things match no file: harmless. Newest messages first: the
+    files of the latest answers are the likeliest sources, and are kept when there are too many."""
     ids: list[str] = []
-    for message in messages or []:
+    for message in reversed(messages or []):
         text = _flatten(message)
         if any(i in text for i in image_ids):
             ids.extend(_UUID_RE.findall(text.lower()))

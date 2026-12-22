@@ -4,6 +4,7 @@ real database (see conftest.py)."""
 import asyncio
 import base64
 import json
+import uuid
 
 import pytest
 from aiohttp import web
@@ -245,6 +246,22 @@ def test_without_file_ids_the_files_cited_in_earlier_turns(owui):
         {"role": "user", "content": "show it"},
     ]
     result, _ = call([IMG[1]], messages=messages)
+    assert result["status"] == "ok"
+
+
+def test_in_a_long_chat_the_files_of_the_latest_messages_come_first(owui):
+    """Over the limit, the oldest file ids are the ones left out."""
+    real = "0c8a8f0e-1b2c-4d5e-8f90-123456789abc"
+    owui.add_file(real, "doc.pdf", header(SHA1, "foil") + link(IMG[1]))
+    STORE[(SHA1, "foil")] = {f"imgs/{IMG[1]}.jpg"}
+    old = [
+        {"role": "tool", "content": f"{uuid.UUID(int=n)} cites {link(IMG[1])}"}
+        for n in range(tool_module._MAX_MESSAGE_FILE_IDS + 50)
+    ]
+    latest = {"role": "tool", "content": f"{real} cites {link(IMG[1])}"}
+    result, _ = call(
+        [IMG[1]], messages=[*old, latest, {"role": "user", "content": "show"}]
+    )
     assert result["status"] == "ok"
 
 
