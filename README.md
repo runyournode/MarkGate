@@ -122,7 +122,8 @@ metadata = result.metadatas[0][0]  # {"source_sha256": "...", "extraction_engine
 
 (Not available when `BYPASS_EMBEDDING_AND_RETRIEVAL` is enabled: nothing is written to the vector DB.)
 
-A ready-made Open WebUI tool that does all of this (and hands the images to a vision model) lives in
+A ready-made Open WebUI tool that does all of this (it hands the images to a vision model, and a
+filter shows the ones it chooses to the user) lives in
 [`extra/openwebui-tools/`](extra/openwebui-tools/README.md) — not part of the MarkGate image.
 
 #### Per-request overrides (`foil` backends only)
