@@ -7,9 +7,10 @@ Order and guards — an index entry is only a candidate, S3 and Redis are checke
      retention_max_clock_skew_s, and has not gone back since the previous flush;
    - at most retention_max_purge_fraction of the indexed processings (and of the image folders)
      are candidates — what a clock jump or a wrong setting would look like otherwise (from
-     FRACTION_MIN_TOTAL items; lifted by `force`, e.g. after a long idle period).
+     FRACTION_MIN_TOTAL items; lifted by `force`, e.g. after a long idle period, and for a kind
+     whose period is 0 days: that asks for all of them).
 1. Processings whose `MAX(last_access, grace_from)` is older than retention_doc_days (or a
-   manual purge's doc_days): under their
+   manual purge's doc_days; 0: all, but those the checks below keep): under their
    processing lock taken without waiting (busy → skipped), not requested since the flush (live
    Redis access → skipped); content.md deleted first (the hits stop at once), then the other own
    files and its own images; a tombstone is kept to count a later re-processing as a regret.
@@ -385,11 +386,17 @@ async def run(
         index, "image_folders", now - periods.image_days * DAY_S
     )
     fraction = settings.retention_max_purge_fraction
-    for name, rows, total in (
-        ("processings", processings, total_p),
-        ("image folders", folders, total_f),
+    for name, rows, total, days in (
+        ("processings", processings, total_p, periods.doc_days),
+        ("image folders", folders, total_f, periods.image_days),
     ):
-        if not force and total >= FRACTION_MIN_TOTAL and len(rows) / total > fraction:
+        # a 0-day period asks for all of them: nothing suspect in purging most of the cache
+        if (
+            days
+            and not force
+            and total >= FRACTION_MIN_TOTAL
+            and len(rows) / total > fraction
+        ):
             reason = (
                 f"{len(rows)} of {total} {name} would be purged "
                 f"(> {fraction:.0%}): clock or settings suspect"

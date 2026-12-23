@@ -442,7 +442,7 @@ statistics are there before you decide.
 | Risk | Guard |
 |---|---|
 | Wrong clock on an instance | All dates are the Redis clock; the purge also checks it against the S3 server's (`retention_max_clock_skew_s`) and that it never went back |
-| Clock jump, wrong setting | No purge when more than `retention_max_purge_fraction` (50 %) of the index would go (from 10 items; `force` lifts it, e.g. after a long idle period); at most `retention_max_deletions_per_run` per run |
+| Clock jump, wrong setting | No purge when more than `retention_max_purge_fraction` (50 %) of the index would go (from 10 items; `force` lifts it, e.g. after a long idle period; not for a 0-day period, which asks for all); at most `retention_max_deletions_per_run` per run |
 | Redis loses its data | Detected (`retention:epoch`): every entry then counts as accessed at that moment — the purge is delayed by one period, nothing is purged early |
 | Index deleted or corrupt | Restored from the newest sound backup, else rebuilt from a full listing of the cache — with the same delay |
 | Mistake in the settings | `retention_dry_run = true`: the job only reports what it would delete |
@@ -453,9 +453,9 @@ statistics are there before you decide.
 |---|---|---|
 | `retention_enabled` | `false` | The daily job also purges (admin / CLI purges are on demand) |
 | `retention_dry_run` | `false` | The daily purge only reports |
-| `retention_doc_days` | `30` | Processing not requested for this long → purged |
-| `retention_image_days` | `60` | Shared images not requested for this long → purged (unless referenced) |
-| `retention_failed_days` | `30` | `failed_requests/` archives older than this → purged |
+| `retention_doc_days` | `30` | Processing not requested for this long → purged; `0`: all, every day (without the 50 % safety stop) |
+| `retention_image_days` | `60` | Shared images not requested for this long → purged (unless referenced); `0`: all those |
+| `retention_failed_days` | `30` | `failed_requests/` archives older than this → purged; `0`: all |
 | `retention_tombstone_days` | `365` | How long a purged processing is remembered (to count its re-processing) |
 | `retention_run_hour_utc` | `3` | The daily job runs at the first check from this hour (UTC) |
 | `retention_check_interval_s` | `3600` | How often each instance checks whether the job is due |
@@ -483,15 +483,15 @@ MB, dates in UTC:
 | Route | Description |
 |---|---|
 | `POST /admin/retention/sync` | Merge the access buffer (Redis) into the index: statistics up to date; deletes nothing |
-| `POST /admin/retention/purge[?dry_run=true][&force=true][&doc_days=&image_days=&failed_days=]` | Sync, then purge (whatever `retention_enabled` says); `dry_run`: report only (same report: its counts are what would be deleted); `force`: lift the circuit breaker; `*_days`: this purge's retention periods (default: the settings) |
+| `POST /admin/retention/purge[?dry_run=true][&force=true][&doc_days=&image_days=&failed_days=]` | Sync, then purge (whatever `retention_enabled` says); `dry_run`: report only (same report: its counts are what would be deleted); `force`: lift the circuit breaker; `*_days`: this purge's retention periods (default: the settings; `0`: all that was requested before the purge, without the 50 % safety stop) |
 | `POST /admin/retention/rebuild` | Rebuild the index from a full listing of the cache (history kept), then sync — deletes nothing |
 | `GET /admin/retention/runs[?limit=20]` | The latest runs (daily, admin or CLI), newest first: dates, purge / dry run, error and warning counts |
 | `GET /admin/retention/runs/{run_id}` | A run's report (`{"status": "running"}` meanwhile) |
 | `GET /admin/retention/stats?since=` | Statistics (dates without offset are UTC) |
 
 The three `POST` answer 202 with a `run_id` at once (409 if a run is in progress). Or from the
-container: `python -m retention sync`, `python -m retention purge [--dry-run] [--force] [--doc-days N] [--image-days N] [--failed-days N]`,
-`python -m retention rebuild`, `python -m retention runs [RUN_ID] [--limit N]`, `python -m retention stats [--since DATE]`
+container: `python -m retention sync`, `python -m retention purge [--dry-run] [--force] [--doc-days N] [--image-days N] [--failed-days N]`
+(`N` from 0: all), `python -m retention rebuild`, `python -m retention runs [RUN_ID] [--limit N]`, `python -m retention stats [--since DATE]`
 (the CLI waits for the run and prints its report). With `admin_routes_enabled = false`, the CLI is
 the only way in.
 

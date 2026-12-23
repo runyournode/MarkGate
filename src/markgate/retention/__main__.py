@@ -29,9 +29,10 @@ from storage import lifespan, s3_is_active
 
 
 def _days(value: str) -> int:
+    """A manual purge's retention period: 0 purges all that was requested before the purge."""
     days = int(value)
-    if days < 1:
-        raise argparse.ArgumentTypeError("at least 1 day")
+    if days < 0:
+        raise argparse.ArgumentTypeError("0 or more days")
     return days
 
 
@@ -133,7 +134,7 @@ def build_parser() -> argparse.ArgumentParser:
             f"--{name}-days",
             type=_days,
             metavar="N",
-            help=f"retention period for this purge (default: the setting {setting})",
+            help=f"retention period for this purge, 0 = all (default: the setting {setting})",
         )
     purge.add_argument(
         "--now", help="ISO date the purge cutoffs are computed from (tests)"

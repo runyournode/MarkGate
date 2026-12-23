@@ -99,7 +99,9 @@ def test_run_starts_the_job_in_the_background(client, monkeypatch):
     }
     client.post("/admin/retention/purge?doc_days=7&failed_days=3")
     assert started[-1]["periods"] == Periods(7, 60, 3)
-    assert client.post("/admin/retention/purge?doc_days=0").status_code == 422
+    client.post("/admin/retention/purge?doc_days=0&image_days=0&failed_days=0")
+    assert started[-1]["periods"] == Periods(0, 0, 0)  # a manual purge of everything
+    assert client.post("/admin/retention/purge?doc_days=-1").status_code == 422
     assert client.post("/admin/retention/sync").status_code == 202
     assert started[-1]["purge"] is False
     response = client.post("/admin/retention/rebuild")
@@ -207,6 +209,15 @@ def test_cli_without_s3_says_so(cli_storage, monkeypatch, capsys):
     monkeypatch.setattr(storage.s3_manager, "_client", None)
     assert run_cli("stats") == 1
     assert "S3 cache disabled" in capsys.readouterr().err
+
+
+def test_cli_purge_periods_from_0_days():
+    args = cli.build_parser().parse_args(
+        ["purge", "--doc-days", "0", "--image-days", "0"]
+    )
+    assert (args.doc_days, args.image_days, args.failed_days) == (0, 0, None)
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["purge", "--doc-days", "-1"])
 
 
 def test_cli_lists_runs_and_prints_one(cli_storage, capsys):

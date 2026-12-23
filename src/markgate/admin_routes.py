@@ -89,16 +89,17 @@ async def purge(
     doc_days: Annotated[
         int | None,
         Query(
-            ge=1,
-            description="Purge processings not requested for this many days. Empty: the "
+            ge=0,
+            description="Purge processings not requested for this many days (0: all those requested before "
+            "the purge, without the 50 % safety stop). Empty: the "
             f"setting retention_doc_days (here {settings.retention_doc_days}).",
         ),
     ] = None,
     image_days: Annotated[
         int | None,
         Query(
-            ge=1,
-            description="Purge shared image folders not requested for this many days (images "
+            ge=0,
+            description="Purge shared image folders not requested for this many days (0: all; images "
             "a cached Markdown still references are kept). Empty: the setting "
             f"retention_image_days (here {settings.retention_image_days}).",
         ),
@@ -106,8 +107,8 @@ async def purge(
     failed_days: Annotated[
         int | None,
         Query(
-            ge=1,
-            description="Purge failed_requests/ archives older than this many days. Empty: "
+            ge=0,
+            description="Purge failed_requests/ archives older than this many days (0: all). Empty: "
             f"the setting retention_failed_days (here {settings.retention_failed_days}).",
         ),
     ] = None,

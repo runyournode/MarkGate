@@ -204,6 +204,69 @@ def test_a_file_purged_whole_loses_its_source_too(s3):
     run(test)
 
 
+def test_a_manual_purge_of_0_days_purges_everything(s3):
+    """0 days: every processing, image folder and source requested before the purge started, at
+    once (no waiting a day). A request arriving during the purge itself is kept, as always (see
+    test_requested_since_the_flush_is_kept)."""
+
+    async def test(client: Redis):
+        await cache(s3, H1, "foil", IMG[:1])
+        await cache(s3, H2, "xberg", ["page1.png"], backend="xberg")
+        await job.run_job(purge=False)
+        await tracking.touch(
+            H2, "xberg"
+        )  # requested again just before: flushed by the purge
+        report = (
+            await job.run_job(purge=True, periods=job.purge_module.Periods(0, 0, 0))
+        )["purge_report"]  # no force: 0 days asks for all of them
+        assert report["periods"] == {"doc_days": 0, "image_days": 0, "failed_days": 0}
+        assert (report["processings_purged"], report["image_folders_purged"]) == (2, 1)
+        assert report["sources_purged"] == 2
+        assert not [k for k in s3.objects if k.startswith("documents/")]
+
+    run(test)
+
+
+def test_the_daily_purge_with_0_day_settings_empties_the_cache(s3, monkeypatch):
+    """retention_*_days = 0: the daily purge empties the cache, the 50 % breaker aside (it is
+    about clocks and wrong settings, and 0 asks for all) — even with more than 10 items."""
+
+    async def test(client: Redis):
+        hashes = [f"{n:064x}" for n in range(12)]
+        for file_hash in hashes:
+            await cache(s3, file_hash, "foil", [])
+        await job.run_job(purge=False)
+        for setting in (
+            "retention_doc_days",
+            "retention_image_days",
+            "retention_failed_days",
+        ):
+            monkeypatch.setattr(job.purge_module.settings, setting, 0)
+        report = (await job.run_job(purge=True))[
+            "purge_report"
+        ]  # as the daily job runs it
+        assert "refused" not in report
+        assert report["processings_purged"] == len(hashes)
+        assert not [k for k in s3.objects if k.startswith("documents/")]
+
+    run(test)
+
+
+def test_retention_periods_are_0_days_or_more():
+    from config.settings import Settings
+
+    assert (
+        Settings(retention_doc_days=0, retention_image_days=0).retention_doc_days == 0
+    )
+    for setting in (
+        "retention_doc_days",
+        "retention_image_days",
+        "retention_failed_days",
+    ):
+        with pytest.raises(ValueError):
+            Settings(**{setting: -1})
+
+
 def test_requested_since_the_flush_is_kept(s3):
     async def test(client: Redis):
         await cache(s3, H1, "foil", [])
