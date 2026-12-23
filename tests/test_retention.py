@@ -11,7 +11,7 @@ from redis.asyncio import Redis
 
 from locking import _redis_now
 from retention import display, job, purge, scheduler, tracking
-from retention.index import BACKUP_PREFIX, INDEX_KEY, Index
+from retention.index import _DDL, BACKUP_PREFIX, INDEX_KEY, SCHEMA_VERSION, Index
 from retention_redis import needs_redis, run
 
 pytestmark = needs_redis
@@ -546,6 +546,79 @@ def test_stats_weigh_the_cache_gain_against_the_purge_cost(s3):
         assert stats.compute(index_of(s3), since=tomorrow)["cache"]["hits"] == 0
 
     run(test)
+
+
+def test_the_purge_gain_matches_the_purge_reports(s3):
+    """Every kind the purge deletes counts in the stats, as in its report: processings, images,
+    and the sources and failed-request archives too."""
+
+    async def test(client: Redis):
+        await cache(s3, H1, "foil", IMG[:1])
+        await cache(s3, H2, "xberg", ["page1.png"], backend="xberg")
+        old = "failed_requests/20200101_x/error.json"
+        s3.objects[old] = b"x" * 1000
+        s3.mtimes[old] = datetime.now(UTC) - timedelta(days=40)
+        await job.run_job(purge=False)
+        edit_index(s3, no_grace)
+        report = (await job.run_job(purge=True, now=await later(61)))["purge_report"]
+        assert report["sources_purged"] == 2 and report["failed_requests_purged"] == 1
+
+        gain = stats.compute(index_of(s3))["purge_gain"]
+        assert (gain["processings"], gain["image_folders"]) == (2, 1)
+        assert (gain["sources"], gain["failed_requests"]) == (2, 1)
+        daily = (
+            index_of(s3)
+            .conn.execute(
+                "SELECT SUM(freed_bytes), SUM(freed_processing_bytes), SUM(freed_image_bytes), "
+                "SUM(freed_source_bytes), SUM(freed_failed_request_bytes) FROM daily"
+            )
+            .fetchone()
+        )
+        by_kind = [
+            report["processings_freed_bytes"],
+            report["images_freed_bytes"],
+            report["sources_freed_bytes"],
+            report["failed_requests_freed_bytes"],
+        ]
+        assert list(daily[1:]) == by_kind and all(by_kind)
+        assert daily[0] == sum(by_kind)  # the total: every kind
+        assert gain["freed_mb"] == round(sum(by_kind) / 1_000_000, 2)
+        assert gain["freed_mb_by_kind"] == {
+            kind: round(size / 1_000_000, 2)
+            for kind, size in zip(
+                ("processings", "images", "sources", "failed_requests"), by_kind
+            )
+        }
+
+    from retention import stats
+
+    run(test)
+
+
+def test_an_index_of_an_earlier_schema_gets_the_new_counters():
+    """daily of an index created before the counters by kind: they are added, the history kept."""
+    import sqlite3
+
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(
+        _DDL.replace(
+            _DDL[_DDL.index("CREATE TABLE IF NOT EXISTS daily") :].split(");")[0]
+            + ");",
+            "CREATE TABLE IF NOT EXISTS daily (day TEXT PRIMARY KEY, "
+            "purged_processings INTEGER NOT NULL DEFAULT 0, "
+            "freed_bytes INTEGER NOT NULL DEFAULT 0);",
+        )
+    )
+    conn.execute("INSERT INTO meta VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
+    conn.execute("INSERT INTO daily VALUES ('2026-12-01', 3, 4000)")
+    conn.commit()
+    index = Index.from_bytes(conn.serialize())
+    row = index.conn.execute(
+        "SELECT purged_processings, freed_bytes, purged_sources, freed_source_bytes "
+        "FROM daily"
+    ).fetchone()
+    assert tuple(row) == (3, 4000, 0, 0)
+    index.add_daily(0, purged_sources=1, freed_source_bytes=10)  # writable
 
 
 def test_reports_are_readable():

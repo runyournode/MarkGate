@@ -97,7 +97,17 @@ def compute(index: Index, since: float | None = None, top: int = 10) -> dict:
         "purge_gain": {
             "processings": totals["purged_processings"],
             "image_folders": totals["purged_image_folders"],
+            "sources": totals["purged_sources"],
+            "failed_requests": totals["purged_failed_requests"],
+            # every kind, as in the purge reports; by kind since 0.1.7 (before: the total of
+            # processings and image folders only)
             "freed_mb": _mb(totals["freed_bytes"]),
+            "freed_mb_by_kind": {
+                "processings": _mb(totals["freed_processing_bytes"]),
+                "images": _mb(totals["freed_image_bytes"]),
+                "sources": _mb(totals["freed_source_bytes"]),
+                "failed_requests": _mb(totals["freed_failed_request_bytes"]),
+            },
         },
         "net_upstream_s": _s(
             totals["saved_upstream_ms"] - totals["regret_upstream_ms"]

@@ -472,7 +472,9 @@ MB, dates in UTC:
   processing) and the client latency (the same, minus the hit's own duration);
 - **purge cost**: *regrets* — every re-processing of a purged processing (backend time, client
   latency, most re-processed documents) and every image asked after its purge;
-- **purge gain**: processings and image folders purged, bytes freed;
+- **purge gain**: processings, image folders, sources (documents purged whole) and failed-request
+  archives purged, and the space freed: in all (`freed_mb`, as the purge reports add up) and by
+  kind (`freed_mb_by_kind`, counted since 0.1.7);
 - how long purged processings had been idle when asked again (percentiles): the retention that
   would have avoided that share of the re-processings.
 

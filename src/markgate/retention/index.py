@@ -93,7 +93,13 @@ CREATE TABLE IF NOT EXISTS daily (
     regret_wall_ms INTEGER NOT NULL DEFAULT 0,
     purged_processings INTEGER NOT NULL DEFAULT 0,
     purged_image_folders INTEGER NOT NULL DEFAULT 0,
-    freed_bytes INTEGER NOT NULL DEFAULT 0
+    purged_sources INTEGER NOT NULL DEFAULT 0,           -- documents purged whole: source + aliases
+    purged_failed_requests INTEGER NOT NULL DEFAULT 0,   -- failed_requests/ objects
+    freed_bytes INTEGER NOT NULL DEFAULT 0,              -- all of them; by kind below (since 0.1.7)
+    freed_processing_bytes INTEGER NOT NULL DEFAULT 0,
+    freed_image_bytes INTEGER NOT NULL DEFAULT 0,
+    freed_source_bytes INTEGER NOT NULL DEFAULT 0,
+    freed_failed_request_bytes INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
@@ -111,8 +117,25 @@ DAILY_COUNTERS = (
     "regret_wall_ms",
     "purged_processings",
     "purged_image_folders",
+    "purged_sources",
+    "purged_failed_requests",
     "freed_bytes",
+    "freed_processing_bytes",
+    "freed_image_bytes",
+    "freed_source_bytes",
+    "freed_failed_request_bytes",
 )
+
+
+def _add_daily_columns(conn: sqlite3.Connection) -> None:
+    """Counters added to `daily` after an index was created (CREATE TABLE IF NOT EXISTS leaves
+    an existing table as it is): added at 0, the history kept."""
+    present = {row[1] for row in conn.execute("PRAGMA table_info(daily)")}
+    for column in DAILY_COUNTERS:
+        if column not in present:
+            conn.execute(
+                f"ALTER TABLE daily ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+            )
 
 
 class CorruptIndex(Exception):
@@ -159,6 +182,7 @@ class Index:
             if check != "ok":
                 raise CorruptIndex(f"integrity check: {check}")
             conn.executescript(_DDL)  # tables added by a later schema, if any
+            _add_daily_columns(conn)  # and counters
             index = cls(conn)
             if index.meta("schema_version") != SCHEMA_VERSION:
                 raise CorruptIndex(

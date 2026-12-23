@@ -164,7 +164,10 @@ class _Run:
                         (file_hash, signature),
                     )
                     self.index.add_daily(
-                        self.real_now, purged_processings=1, freed_bytes=freed
+                        self.real_now,
+                        purged_processings=1,
+                        freed_bytes=freed,
+                        freed_processing_bytes=freed,
                     )
                 self.touched_hashes.add(file_hash)
         except Exception as e:  # noqa: BLE001  # one item's failure is reported, the purge goes on
@@ -242,6 +245,7 @@ class _Run:
                         self.real_now,
                         purged_image_folders=int(emptied),
                         freed_bytes=freed,
+                        freed_image_bytes=freed,
                     )
                 self.touched_hashes.add(file_hash)
         except Exception as e:  # noqa: BLE001  # one item's failure is reported, the purge goes on
@@ -277,10 +281,18 @@ class _Run:
                 ):
                     self.counts["sources_kept_other_files"] += 1
                     return
+                freed = sum(obj.size for obj in objects)
                 self.counts["sources_purged"] += 1
-                self.counts["sources_freed_bytes"] += sum(obj.size for obj in objects)
+                self.counts["sources_freed_bytes"] += freed
                 if not self.dry_run:
                     await s3_delete_keys(obj.key for obj in objects)
+                    with self.index.conn:
+                        self.index.add_daily(
+                            self.real_now,
+                            purged_sources=1,
+                            freed_bytes=freed,
+                            freed_source_bytes=freed,
+                        )
         except Exception as e:  # noqa: BLE001  # one item's failure is reported, the purge goes on
             self.error(f"source {file_hash}", e)
 
@@ -294,10 +306,18 @@ class _Run:
                 async for obj in s3_list(settings.failed_requests_s3_prefix + "/")
                 if obj.last_modified.timestamp() < cutoff
             ]
+            freed = sum(obj.size for obj in old)
             self.counts["failed_requests_purged"] = len(old)
-            self.counts["failed_requests_freed_bytes"] = sum(obj.size for obj in old)
+            self.counts["failed_requests_freed_bytes"] = freed
             if old and not self.dry_run:
                 await s3_delete_keys(obj.key for obj in old)
+                with self.index.conn:
+                    self.index.add_daily(
+                        self.real_now,
+                        purged_failed_requests=len(old),
+                        freed_bytes=freed,
+                        freed_failed_request_bytes=freed,
+                    )
         except Exception as e:  # noqa: BLE001  # one item's failure is reported, the purge goes on
             self.error("failed_requests", e)
 
